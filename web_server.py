@@ -34,16 +34,25 @@ class OAuthWebServer:
         @self.app.route('/')
         def home():
             """首页 - 获取授权码"""
-            state = request.args.get('state') # 用户QQ号
-            code = request.args.get('code') # 授权码
+            state = (request.args.get('state') or '').strip() # 用户QQ号
+            code = (request.args.get('code') or '').strip() # 授权码
             
             if code and state:
                 # 如果有 code 和 state，说明是授权回调
                 logger.info(f"收到授权回调 - state: {state}, code: {code}")
                 try:
                     # 在同步函数中调用异步方法
-                    asyncio.run(self.res_mgr.handle_oauth(qq_number=state, code=code))
-                    return "✅ 授权成功！"
+                    success = asyncio.run(self.res_mgr.handle_oauth(qq_number=state, code=code))
+                    if success:
+                        # 二次校验：必须能从DB读回token，才算真正授权成功
+                        token_data = self.res_mgr.get_token(state)
+                        if token_data and token_data.get('access_token'):
+                            logger.info(f"OAuth回调二次校验通过，DB路径: {self.res_mgr.db_file}")
+                            return "✅ 授权成功！"
+
+                        logger.error(f"OAuth回调二次校验失败，DB中仍无token，DB路径: {self.res_mgr.db_file}")
+                        return "❌ 授权失败：回调后未在数据库中读到token。"
+                    return "❌ 授权失败：token保存失败或授权码无效，请查看日志。"
                 except Exception as e:
                     logger.error(f"处理授权失败: {e}")
                     return f"❌ 授权失败: {str(e)}"
