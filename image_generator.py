@@ -30,6 +30,24 @@ class ImageGenerator:
         self.fonts_dir = self.plugins_dir / "fonts"
         self.fonts_dir.mkdir(exist_ok=True)
 
+    def save_compact_webp(self, image: Image.Image, output_path):
+        """优先保存为 WebP 以减小体积；失败时回退到 PNG。"""
+        path = Path(output_path)
+        if path.suffix.lower() != '.webp':
+            path = path.with_suffix('.webp')
+
+        # 已确认不需要透明通道时，统一转 RGB 可稳定减小体积
+        img = image if image.mode == 'RGB' else image.convert('RGB')
+
+        try:
+            img.save(path, 'WEBP', quality=90, method=6)
+            return path
+        except Exception:
+            # WEBP 编码失败时，回退为 PNG 以保证可用性
+            fallback_path = path.with_suffix('.png')
+            img.save(fallback_path, 'PNG', optimize=True, compress_level=9)
+            return fallback_path
+
     def draw_blurred_text(self, image, position, text, font, fill, blur_radius,
                            blur_color=None, blur_offset=(0, 0), stroke_width=0,
                            stroke_fill=None, anchor=None):
@@ -561,9 +579,9 @@ class ImageGenerator:
         # 保存图片
         if output_path is None:
             random_name = ''.join(random.choices(string.ascii_letters + string.digits, k=8))
-            output_path = self.temp_dir / f"dsb_{random_name}.png"
+            output_path = self.temp_dir / f"dsb_{random_name}.webp"
         
-        canvas.save(output_path, 'PNG', quality=95)
+        output_path = self.save_compact_webp(canvas, output_path)
         return str(output_path)
 
     async def create_song_info_image(self, song_data, output_path=None):
@@ -931,9 +949,9 @@ class ImageGenerator:
         # 保存图片
         if output_path is None:
             random_name = ''.join(random.choices(string.ascii_letters + string.digits, k=8))
-            output_path = self.temp_dir / f"song_info_{random_name}.png"
+            output_path = self.temp_dir / f"song_info_{random_name}.webp"
         
-        canvas.save(output_path, 'PNG', quality=95)
+        output_path = self.save_compact_webp(canvas, output_path)
         return str(output_path)
 
     async def create_b30_image(self, songs_data, player_name="CHUNITHM", output_path=None):
@@ -1374,9 +1392,9 @@ class ImageGenerator:
         # 保存图片
         if output_path is None:
             random_name = ''.join(random.choices(string.ascii_letters + string.digits, k=8))
-            output_path = self.temp_dir / f"b30_{random_name}.png"
+            output_path = self.temp_dir / f"b30_{random_name}.webp"
         
-        canvas.save(output_path, 'PNG', quality=95)
+        output_path = self.save_compact_webp(canvas, output_path)
         return str(output_path)
     
     async def create_overpower_image(self, data, player_name="CHUNITHM", arg="level", output_path=None):
@@ -1714,9 +1732,9 @@ class ImageGenerator:
         # 保存图片
         if output_path is None:
             random_name = ''.join(random.choices(string.ascii_letters + string.digits, k=8))
-            output_path = self.temp_dir / f"overpower_{random_name}.png"
+            output_path = self.temp_dir / f"overpower_{random_name}.webp"
         
-        canvas.save(output_path, 'PNG', quality=95)
+        output_path = self.save_compact_webp(canvas, output_path)
         return str(output_path)
     
     async def create_list_image(self, data, player_name="CHUNITHM", output_path=None):
@@ -2113,7 +2131,7 @@ class ImageGenerator:
                     {
                         # 分数
                         'text': f"{song.get('score', 0):,}",
-                        'position': (jacket_x + 68, jacket_y + 160),
+                        'position': (jacket_x + 68, jacket_y + 161),
                         'font': score_font,
                         'color': 'black',
                         'anchor': 'mm',
@@ -2196,7 +2214,7 @@ class ImageGenerator:
         # 保存图片
         if output_path is None:
             random_name = ''.join(random.choices(string.ascii_letters + string.digits, k=8))
-            output_path = self.temp_dir / f"list_{random_name}.png"
+            output_path = self.temp_dir / f"list_{random_name}.webp"
         
-        canvas.save(output_path, 'PNG', quality=95)
+        output_path = self.save_compact_webp(canvas, output_path)
         return str(output_path)
