@@ -58,7 +58,8 @@ class ResourceManager:
             22000: "LMN",
             22500: "LMN+",
             23000: "VRS",
-            23500: "XVRS"
+            24000: "XVRS",
+            24500: "XVX"
         }
         self.genre_abbr_map = {
             "流行 & 动漫": "P&A",
@@ -97,15 +98,16 @@ class ResourceManager:
             22000: ["luminous", "lmn", "lum"],
             22500: ["luminous plus", "lmn plus", "lum plus", "luminous+", "lmn+", "lum+"],
             23000: ["verse", "vrs"],
-            23500: ["x-verse", "x-vrs", "x verse", "x vrs"]
+            24000: ["x-verse", "x-vrs", "x verse", "x vrs", "x-v", "xv"],
+            24500: ["x-verse-x", "x-vrs-x", "x verse x", "x vrs x", "xvrsx", "xversex", "xvx", "x-v-x"]
         }
 
     def generate_level_map(self):
         const = 1.0
-        while const <= 15.9:
+        while const <= 16.9:
             self.level_map[f"{const:.1f}"] = (const - 1e-6, const + 1e-6)
             const += 0.1
-        for level in range(1, 16):
+        for level in range(1, 17):
             self.level_map[str(level)] = (level - 1e-6, level + 0.4 + 1e-6)
             self.level_map[str(level) + '+'] = (level + 0.5 - 1e-6, level + 0.9 + 1e-6)
 
@@ -478,7 +480,7 @@ class ResourceManager:
             async with aiohttp.ClientSession() as session:
                 versions = []
                 # 获取歌曲列表
-                async with session.get(url_songs, params={"version": 23000, "notes": "true"}) as resp:
+                async with session.get(url_songs, params={"notes": "true"}) as resp:
                     if resp.status != 200:
                         raise Exception(f"歌曲API返回错误: {resp.status}")
                     data = await resp.json()
@@ -1166,8 +1168,8 @@ class ResourceManager:
     async def get_max_best(self):
         b30_list = []
         n20_list = []
-        new_version1 = 22500 # LUMINOUS PLUS
-        new_version2 = 23000 # VERSE
+        new_version1 = 24000 # X-VERSE
+        new_version2 = 24500 # X-VERSE-X
         b30_lowest = 0
         n20_lowest = 0
 
