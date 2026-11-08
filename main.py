@@ -48,11 +48,19 @@ class ChunithmBot(Star):
         return None
 
     @staticmethod
-    def _quoted_image_result(event, image_path, text=None):
-        reply_id = getattr(getattr(event, "message_obj", None), "message_id", None)
-        components = [Comp.Reply(id=str(reply_id))] if reply_id is not None else []
+    def _image_chain_result(event, image_path, text=None):
+        """使用消息链发送图文，引用原消息交由 Bot 的全局设置处理。"""
+        components = []
         if text:
             components.append(Comp.Plain(text))
+        components.append(Comp.Image.fromFileSystem(str(image_path)))
+        return event.chain_result(components)
+
+    @staticmethod
+    def _quoted_image_result(event, image_path):
+        """纯图片回复显式引用触发消息。"""
+        reply_id = getattr(getattr(event, "message_obj", None), "message_id", None)
+        components = [Comp.Reply(id=str(reply_id))] if reply_id is not None else []
         components.append(Comp.Image.fromFileSystem(str(image_path)))
         return event.chain_result(components)
 
@@ -77,7 +85,7 @@ class ChunithmBot(Star):
             yield event.plain_result("图片生成失败，请稍后重试。")
             return
         text = f"c{song['id']} - {song['title']} [{self.res_mgr.DIFFICULTY_NAMES[chart['difficulty']]}]\n"
-        yield self._quoted_image_result(event, image_path, text)
+        yield self._image_chain_result(event, image_path, text)
         self.res_mgr.cleanup_old_files()
     
     def search_song(self, keyword, threshold=60):
