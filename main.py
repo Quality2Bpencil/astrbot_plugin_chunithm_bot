@@ -415,9 +415,25 @@ class ChunithmBot(Star):
         parts = full_message.split()
 
         if len(parts) >= 2:
-            param = " ".join(parts[1:])  # 获取难度或定数参数
+            option_index = next((index for index, part in enumerate(parts[1:], start=1) if part.startswith("-")), None)
+            if option_index is None:
+                param = " ".join(parts[1:])
+                option = None
+            else:
+                param = " ".join(parts[1:option_index])
+                option = parts[option_index].lower()
+                if option_index == 1 or option not in ("-noconst", "-nolevel") or len(parts) > option_index + 1:
+                    yield event.plain_result("指令格式错误，正确格式：/list [难度/定数/版本] (-noconst/-nolevel)")
+                    return
+            if not param:
+                yield event.plain_result("指令格式错误，正确格式：/list [难度/定数/版本] (-noconst/-nolevel)")
+                return
+            no_const = option == "-noconst"
+            no_level = option == "-nolevel"
 
-            song_list = await self.res_mgr.get_list(param, qq_number)
+            song_list = await self.res_mgr.get_list(
+                param, qq_number, no_const=no_const, no_level=no_level
+            )
             error_message = self._get_query_error_message(song_list)
             if error_message:
                 yield event.plain_result(error_message)
