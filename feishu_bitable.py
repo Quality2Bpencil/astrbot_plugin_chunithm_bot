@@ -270,9 +270,7 @@ def save_ranked_tables_as_image(records: list[dict[str, Any]], output_path: str 
 
     y = 10
     for group_name, (title, headers, rows, widths) in zip(("master", "expert"), prepared):
-        rule = "直邀 + 排名前 21 名" if group_name == "master" else "排名前 12 名"
-        title_text = f"{title}    浅绿色：晋级（{rule}）"
-        draw.text((width / 2, y + row_height / 2), title_text, fill="#7b2cbf" if group_name == "master" else "#c1121f", font=header_font, anchor="mm")
+        draw.text((width / 2, y + row_height / 2), title, fill="#7b2cbf" if group_name == "master" else "#c1121f", font=header_font, anchor="mm")
         y += row_height
         x = 0
         for index, header in enumerate(headers):
@@ -282,8 +280,9 @@ def save_ranked_tables_as_image(records: list[dict[str, Any]], output_path: str 
         for row_index, row in enumerate(rows):
             y += row_height
             x = 0
-            fill = "#d9efdf" if _is_qualified(group_name, row[0]) else ("#f3f7fa" if row_index % 2 else "white")
+            row_fill = "#f3f7fa" if row_index % 2 else "white"
             for column, value in enumerate(row):
+                fill = "#d9efdf" if column == 0 and _is_qualified(group_name, row[0]) else row_fill
                 draw.rectangle((x, y, x + widths[column], y + row_height), fill=fill, outline="#d8e0e6")
                 font = fitting_font(value[:100], widths[column] - padding * 2, 22) if 2 <= column < len(row) - 1 else body_font
                 draw.text((x + widths[column] / 2, y + row_height / 2), value[:100], fill="#202124", font=font, anchor="mm")
