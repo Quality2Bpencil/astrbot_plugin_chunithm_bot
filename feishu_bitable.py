@@ -84,8 +84,20 @@ def _fetch_records(config: FeishuConfig) -> list[dict[str, Any]]:
 GROUP_FIELD = "比赛组别"
 SUBMIT_TIME_FIELD = "提交时间"
 GROUPS = {
-    "master": {"title": "MASTER 组", "nickname": "昵称 (Master)", "total": "Master组总分", "score_fields": ["エータ・ベータ・イータ", "Cult future", "Scythe of Death"]},
-    "expert": {"title": "EXPERT 组", "nickname": "昵称 (Expert)", "total": "Expert组总分", "score_fields": ["ハードコア・シンドローム", "初音天地開闢神話", "Iudicium"]},
+    "master": {
+        "title": "MASTER 组", "nickname": "昵称 (Master)",
+        "score_fields": [
+            "エータ・ベータ・イータ", "Cult future", "Scythe of Death",
+            "ヒュブリスの頂に聳えるのは", "A Site De La Rue", "Stardust:RAY",
+        ],
+    },
+    "expert": {
+        "title": "EXPERT 组", "nickname": "昵称 (Expert)",
+        "score_fields": [
+            "ハードコア・シンドローム", "初音天地開闢神話", "Iudicium",
+            "Sage", "SINister Evolution", "Latent Kingdom",
+        ],
+    },
 }
 
 
@@ -94,15 +106,19 @@ def _field_value(record: dict[str, Any], field: str) -> Any:
     if isinstance(value, list):
         value = value[0] if value else ""
     if isinstance(value, dict):
-        return value.get("text") or value.get("name") or value.get("value") or str(value)
+        for key in ("text", "name", "value"):
+            if value.get(key) is not None and value[key] != "":
+                return value[key]
+        return str(value)
     return value
 
 
 def _score(value: Any) -> float:
     try:
-        return float(str(value).replace(",", "").strip())
+        score = float(str(value).replace(",", "").strip())
+        return score if float("-inf") < score < float("inf") else 0.0
     except (TypeError, ValueError):
-        return float("-inf")
+        return 0.0
 
 
 def _format_time(value: Any) -> str:
@@ -119,9 +135,13 @@ def _format_time(value: Any) -> str:
 def _group_rows(records: list[dict[str, Any]], group_name: str) -> tuple[list[str], list[list[str]]]:
     group = GROUPS[group_name]
     selected = [r for r in records if group_name in str(_field_value(r, GROUP_FIELD)).lower()]
-    selected.sort(key=lambda r: _score(_field_value(r, group["total"])), reverse=True)
+    def total_score(record):
+        # Missing or nonnumeric scores contribute zero to the six-song total.
+        return sum(_score(_field_value(record, field)) for field in group["score_fields"])
+
+    selected.sort(key=total_score, reverse=True)
     headers = ["名次", "昵称", "总分", *group["score_fields"], SUBMIT_TIME_FIELD]
-    return headers, [[str(rank), str(_field_value(record, group["nickname"])), str(_field_value(record, group["total"])), *(str(_field_value(record, field)) for field in group["score_fields"]), _format_time(_field_value(record, SUBMIT_TIME_FIELD))] for rank, record in enumerate(selected, 1)]
+    return headers, [[str(rank), str(_field_value(record, group["nickname"])), f"{total_score(record):.10f}".rstrip("0").rstrip("."), *(str(_field_value(record, field)) for field in group["score_fields"]), _format_time(_field_value(record, SUBMIT_TIME_FIELD))] for rank, record in enumerate(selected, 1)]
 
 
 def _font(size: int, bold: bool = False):
@@ -169,7 +189,9 @@ def save_ranked_tables_as_image(records: list[dict[str, Any]], output_path: str 
     submit_width = required_width([h[-1] for _, h, _ in tables] + [r[-1] for _, _, rs in tables for r in rs])
     prepared = []
     for title, headers, rows in tables:
-        widths = [required_width([headers[0], *[r[0] for r in rows]]), nickname_width, total_width, total_width, total_width, total_width, submit_width]
+        widths = [required_width([headers[0], *[r[0] for r in rows]]), nickname_width, total_width]
+        widths.extend([total_width] * (len(headers) - 4))
+        widths.append(submit_width)
         prepared.append((title, headers, rows, widths))
     width = max(sum(item[3]) for item in prepared)
     height = sum(row_height * (len(item[2]) + 2) + 10 for item in prepared) + 10
@@ -197,7 +219,7 @@ def save_ranked_tables_as_image(records: list[dict[str, Any]], output_path: str 
             x = 0
             for column, value in enumerate(row):
                 draw.rectangle((x, y, x + widths[column], y + row_height), fill="#f3f7fa" if row_index % 2 else "white", outline="#d8e0e6")
-                font = fitting_font(value[:100], widths[column] - padding * 2, 22) if 2 <= column <= 5 else body_font
+                font = fitting_font(value[:100], widths[column] - padding * 2, 22) if 2 <= column < len(row) - 1 else body_font
                 draw.text((x + widths[column] / 2, y + row_height / 2), value[:100], fill="#202124", font=font, anchor="mm")
                 x += widths[column]
         y += row_height + 10
