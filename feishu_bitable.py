@@ -113,12 +113,26 @@ def _field_value(record: dict[str, Any], field: str) -> Any:
     return value
 
 
-def _score(value: Any) -> float:
+def _score(value: Any) -> float | None:
     try:
         score = float(str(value).replace(",", "").strip())
-        return score if float("-inf") < score < float("inf") else 0.0
+        return score if float("-inf") < score < float("inf") else None
     except (TypeError, ValueError):
-        return 0.0
+        return None
+
+
+def _submit_timestamp(value: Any) -> float:
+    """Compare raw submission times before formatting away seconds."""
+    if value in (None, ""):
+        return float("-inf")
+    try:
+        if isinstance(value, (int, float)):
+            timestamp = value / 1000
+        else:
+            timestamp = datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
+        return timestamp if float("-inf") < timestamp < float("inf") else float("-inf")
+    except (ValueError, OverflowError, OSError):
+        return float("-inf")
 
 
 def _format_time(value: Any) -> str:
@@ -134,14 +148,45 @@ def _format_time(value: Any) -> str:
 
 def _group_rows(records: list[dict[str, Any]], group_name: str) -> tuple[list[str], list[list[str]]]:
     group = GROUPS[group_name]
-    selected = [r for r in records if group_name in str(_field_value(r, GROUP_FIELD)).lower()]
-    def total_score(record):
-        # Missing or nonnumeric scores contribute zero to the six-song total.
-        return sum(_score(_field_value(record, field)) for field in group["score_fields"])
+    players = {}
+    for record_index, record in enumerate(records):
+        if group_name not in str(_field_value(record, GROUP_FIELD)).lower():
+            continue
+        nickname = str(_field_value(record, group["nickname"]) or "").strip()
+        # Do not combine unidentified submissions into a single player.
+        key = ("nickname", nickname) if nickname else ("record", record_index)
+        player = players.setdefault(key, {
+            "nickname": nickname,
+            "scores": [None] * len(group["score_fields"]),
+            "submit_time": "",
+            "timestamp": float("-inf"),
+        })
+        for index, field in enumerate(group["score_fields"]):
+            score = _score(_field_value(record, field))
+            previous = player["scores"][index]
+            if score is not None and (previous is None or score > previous):
+                player["scores"][index] = score
+        submit_time = _field_value(record, SUBMIT_TIME_FIELD)
+        timestamp = _submit_timestamp(submit_time)
+        if timestamp > player["timestamp"]:
+            player["submit_time"] = submit_time
+            player["timestamp"] = timestamp
 
-    selected.sort(key=total_score, reverse=True)
+    def total_score(player):
+        return sum(score for score in player["scores"] if score is not None)
+
+    def format_score(score):
+        return f"{score:.10f}".rstrip("0").rstrip(".")
+
+    selected = sorted(players.values(), key=total_score, reverse=True)
     headers = ["名次", "昵称", "总分", *group["score_fields"], SUBMIT_TIME_FIELD]
-    return headers, [[str(rank), str(_field_value(record, group["nickname"])), f"{total_score(record):.10f}".rstrip("0").rstrip("."), *(str(_field_value(record, field)) for field in group["score_fields"]), _format_time(_field_value(record, SUBMIT_TIME_FIELD))] for rank, record in enumerate(selected, 1)]
+    rows = [
+        [str(rank), player["nickname"], format_score(total_score(player)),
+         *("-" if score is None else format_score(score) for score in player["scores"]),
+         _format_time(player["submit_time"])]
+        for rank, player in enumerate(selected, 1)
+    ]
+    return headers, rows
 
 
 def _font(size: int, bold: bool = False):
