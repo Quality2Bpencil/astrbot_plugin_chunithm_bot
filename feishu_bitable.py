@@ -83,6 +83,8 @@ def _fetch_records(config: FeishuConfig) -> list[dict[str, Any]]:
 
 GROUP_FIELD = "比赛组别"
 SUBMIT_TIME_FIELD = "提交时间"
+MASTER_INVITEES = ("黄区", "2Bpencil", "YYDFW")
+QUALIFICATION_LIMITS = {"master": 21, "expert": 12}
 GROUPS = {
     "master": {
         "title": "MASTER 组", "nickname": "昵称 (Master)",
@@ -178,15 +180,31 @@ def _group_rows(records: list[dict[str, Any]], group_name: str) -> tuple[list[st
     def format_score(score):
         return f"{score:.10f}".rstrip("0").rstrip(".")
 
+    invited = []
+    if group_name == "master":
+        for nickname in MASTER_INVITEES:
+            invited.append(players.pop(("nickname", nickname), {
+                "nickname": nickname,
+                "scores": [None] * len(group["score_fields"]),
+                "submit_time": "",
+            }))
     selected = sorted(players.values(), key=total_score, reverse=True)
+    ranked_players = [("直邀", player) for player in invited]
+    ranked_players.extend((str(rank), player) for rank, player in enumerate(selected, 1))
     headers = ["名次", "昵称", "总分", *group["score_fields"], SUBMIT_TIME_FIELD]
     rows = [
         [str(rank), player["nickname"], format_score(total_score(player)),
          *("-" if score is None else format_score(score) for score in player["scores"]),
          _format_time(player["submit_time"])]
-        for rank, player in enumerate(selected, 1)
+        for rank, player in ranked_players
     ]
     return headers, rows
+
+
+def _is_qualified(group_name: str, rank: str) -> bool:
+    if rank == "直邀":
+        return group_name == "master"
+    return rank.isdigit() and 1 <= int(rank) <= QUALIFICATION_LIMITS[group_name]
 
 
 def _font(size: int, bold: bool = False):
@@ -251,8 +269,10 @@ def save_ranked_tables_as_image(records: list[dict[str, Any]], output_path: str 
         return _font(10, bold)
 
     y = 10
-    for title, headers, rows, widths in prepared:
-        draw.text((width / 2, y + row_height / 2), title, fill="#7b2cbf" if title.startswith("MASTER") else "#c1121f", font=header_font, anchor="mm")
+    for group_name, (title, headers, rows, widths) in zip(("master", "expert"), prepared):
+        rule = "直邀 + 排名前 21 名" if group_name == "master" else "排名前 12 名"
+        title_text = f"{title}    浅绿色：晋级（{rule}）"
+        draw.text((width / 2, y + row_height / 2), title_text, fill="#7b2cbf" if group_name == "master" else "#c1121f", font=header_font, anchor="mm")
         y += row_height
         x = 0
         for index, header in enumerate(headers):
@@ -262,8 +282,9 @@ def save_ranked_tables_as_image(records: list[dict[str, Any]], output_path: str 
         for row_index, row in enumerate(rows):
             y += row_height
             x = 0
+            fill = "#d9efdf" if _is_qualified(group_name, row[0]) else ("#f3f7fa" if row_index % 2 else "white")
             for column, value in enumerate(row):
-                draw.rectangle((x, y, x + widths[column], y + row_height), fill="#f3f7fa" if row_index % 2 else "white", outline="#d8e0e6")
+                draw.rectangle((x, y, x + widths[column], y + row_height), fill=fill, outline="#d8e0e6")
                 font = fitting_font(value[:100], widths[column] - padding * 2, 22) if 2 <= column < len(row) - 1 else body_font
                 draw.text((x + widths[column] / 2, y + row_height / 2), value[:100], fill="#202124", font=font, anchor="mm")
                 x += widths[column]
