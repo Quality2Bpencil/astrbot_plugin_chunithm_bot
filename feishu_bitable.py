@@ -83,9 +83,23 @@ def _fetch_records(config: FeishuConfig) -> list[dict[str, Any]]:
 
 GROUP_FIELD = "比赛组别"
 SUBMIT_TIME_FIELD = "提交时间"
+MASTER_INVITEES = ("黄区", "2Bpencil", "YYDFW")
+QUALIFICATION_LIMITS = {"master": 21, "expert": 12}
 GROUPS = {
-    "master": {"title": "MASTER 组", "nickname": "昵称 (Master)", "total": "Master组总分", "score_fields": ["エータ・ベータ・イータ", "Cult future", "Scythe of Death"]},
-    "expert": {"title": "EXPERT 组", "nickname": "昵称 (Expert)", "total": "Expert组总分", "score_fields": ["ハードコア・シンドローム", "初音天地開闢神話", "Iudicium"]},
+    "master": {
+        "title": "MASTER 组", "nickname": "昵称 (Master)",
+        "score_fields": [
+            "エータ・ベータ・イータ", "Cult future", "Scythe of Death",
+            "ヒュブリスの頂に聳えるのは", "A Site De La Rue", "Stardust:RAY",
+        ],
+    },
+    "expert": {
+        "title": "EXPERT 组", "nickname": "昵称 (Expert)",
+        "score_fields": [
+            "ハードコア・シンドローム", "初音天地開闢神話", "Iudicium",
+            "Sage", "SINister Evolution", "Latent Kingdom",
+        ],
+    },
 }
 
 
@@ -94,14 +108,32 @@ def _field_value(record: dict[str, Any], field: str) -> Any:
     if isinstance(value, list):
         value = value[0] if value else ""
     if isinstance(value, dict):
-        return value.get("text") or value.get("name") or value.get("value") or str(value)
+        for key in ("text", "name", "value"):
+            if value.get(key) is not None and value[key] != "":
+                return value[key]
+        return str(value)
     return value
 
 
-def _score(value: Any) -> float:
+def _score(value: Any) -> float | None:
     try:
-        return float(str(value).replace(",", "").strip())
+        score = float(str(value).replace(",", "").strip())
+        return score if float("-inf") < score < float("inf") else None
     except (TypeError, ValueError):
+        return None
+
+
+def _submit_timestamp(value: Any) -> float:
+    """Compare raw submission times before formatting away seconds."""
+    if value in (None, ""):
+        return float("-inf")
+    try:
+        if isinstance(value, (int, float)):
+            timestamp = value / 1000
+        else:
+            timestamp = datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
+        return timestamp if float("-inf") < timestamp < float("inf") else float("-inf")
+    except (ValueError, OverflowError, OSError):
         return float("-inf")
 
 
@@ -118,10 +150,61 @@ def _format_time(value: Any) -> str:
 
 def _group_rows(records: list[dict[str, Any]], group_name: str) -> tuple[list[str], list[list[str]]]:
     group = GROUPS[group_name]
-    selected = [r for r in records if group_name in str(_field_value(r, GROUP_FIELD)).lower()]
-    selected.sort(key=lambda r: _score(_field_value(r, group["total"])), reverse=True)
+    players = {}
+    for record_index, record in enumerate(records):
+        if group_name not in str(_field_value(record, GROUP_FIELD)).lower():
+            continue
+        nickname = str(_field_value(record, group["nickname"]) or "").strip()
+        # Do not combine unidentified submissions into a single player.
+        key = ("nickname", nickname) if nickname else ("record", record_index)
+        player = players.setdefault(key, {
+            "nickname": nickname,
+            "scores": [None] * len(group["score_fields"]),
+            "submit_time": "",
+            "timestamp": float("-inf"),
+        })
+        for index, field in enumerate(group["score_fields"]):
+            score = _score(_field_value(record, field))
+            previous = player["scores"][index]
+            if score is not None and (previous is None or score > previous):
+                player["scores"][index] = score
+        submit_time = _field_value(record, SUBMIT_TIME_FIELD)
+        timestamp = _submit_timestamp(submit_time)
+        if timestamp > player["timestamp"]:
+            player["submit_time"] = submit_time
+            player["timestamp"] = timestamp
+
+    def total_score(player):
+        return sum(score for score in player["scores"] if score is not None)
+
+    def format_score(score):
+        return f"{score:.10f}".rstrip("0").rstrip(".")
+
+    invited = []
+    if group_name == "master":
+        for nickname in MASTER_INVITEES:
+            invited.append(players.pop(("nickname", nickname), {
+                "nickname": nickname,
+                "scores": [None] * len(group["score_fields"]),
+                "submit_time": "",
+            }))
+    selected = sorted(players.values(), key=total_score, reverse=True)
+    ranked_players = [("直邀", player) for player in invited]
+    ranked_players.extend((str(rank), player) for rank, player in enumerate(selected, 1))
     headers = ["名次", "昵称", "总分", *group["score_fields"], SUBMIT_TIME_FIELD]
-    return headers, [[str(rank), str(_field_value(record, group["nickname"])), str(_field_value(record, group["total"])), *(str(_field_value(record, field)) for field in group["score_fields"]), _format_time(_field_value(record, SUBMIT_TIME_FIELD))] for rank, record in enumerate(selected, 1)]
+    rows = [
+        [str(rank), player["nickname"], format_score(total_score(player)),
+         *("-" if score is None else format_score(score) for score in player["scores"]),
+         _format_time(player["submit_time"])]
+        for rank, player in ranked_players
+    ]
+    return headers, rows
+
+
+def _is_qualified(group_name: str, rank: str) -> bool:
+    if rank == "直邀":
+        return group_name == "master"
+    return rank.isdigit() and 1 <= int(rank) <= QUALIFICATION_LIMITS[group_name]
 
 
 def _font(size: int, bold: bool = False):
@@ -169,7 +252,9 @@ def save_ranked_tables_as_image(records: list[dict[str, Any]], output_path: str 
     submit_width = required_width([h[-1] for _, h, _ in tables] + [r[-1] for _, _, rs in tables for r in rs])
     prepared = []
     for title, headers, rows in tables:
-        widths = [required_width([headers[0], *[r[0] for r in rows]]), nickname_width, total_width, total_width, total_width, total_width, submit_width]
+        widths = [required_width([headers[0], *[r[0] for r in rows]]), nickname_width, total_width]
+        widths.extend([total_width] * (len(headers) - 4))
+        widths.append(submit_width)
         prepared.append((title, headers, rows, widths))
     width = max(sum(item[3]) for item in prepared)
     height = sum(row_height * (len(item[2]) + 2) + 10 for item in prepared) + 10
@@ -184,8 +269,8 @@ def save_ranked_tables_as_image(records: list[dict[str, Any]], output_path: str 
         return _font(10, bold)
 
     y = 10
-    for title, headers, rows, widths in prepared:
-        draw.text((width / 2, y + row_height / 2), title, fill="#7b2cbf" if title.startswith("MASTER") else "#c1121f", font=header_font, anchor="mm")
+    for group_name, (title, headers, rows, widths) in zip(("master", "expert"), prepared):
+        draw.text((width / 2, y + row_height / 2), title, fill="#7b2cbf" if group_name == "master" else "#c1121f", font=header_font, anchor="mm")
         y += row_height
         x = 0
         for index, header in enumerate(headers):
@@ -195,11 +280,15 @@ def save_ranked_tables_as_image(records: list[dict[str, Any]], output_path: str 
         for row_index, row in enumerate(rows):
             y += row_height
             x = 0
+            row_fill = "#f3f7fa" if row_index % 2 else "white"
             for column, value in enumerate(row):
-                draw.rectangle((x, y, x + widths[column], y + row_height), fill="#f3f7fa" if row_index % 2 else "white", outline="#d8e0e6")
-                font = fitting_font(value[:100], widths[column] - padding * 2, 22) if 2 <= column <= 5 else body_font
+                fill = "#d9efdf" if column == 0 and _is_qualified(group_name, row[0]) else row_fill
+                draw.rectangle((x, y, x + widths[column], y + row_height), fill=fill, outline="#d8e0e6")
+                font = fitting_font(value[:100], widths[column] - padding * 2, 22) if 2 <= column < len(row) - 1 else body_font
                 draw.text((x + widths[column] / 2, y + row_height / 2), value[:100], fill="#202124", font=font, anchor="mm")
                 x += widths[column]
+            if group_name == "master" and row_index > 0 and rows[row_index - 1][0] == "直邀" and row[0] == "1":
+                draw.line((0, y, sum(widths) - 1, y), fill="#1f4e78", width=4)
         y += row_height + 10
     output = Path(output_path)
     output.parent.mkdir(parents=True, exist_ok=True)
