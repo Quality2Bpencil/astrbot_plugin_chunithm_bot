@@ -287,6 +287,8 @@ def save_ranked_tables_as_image(records: list[dict[str, Any]], output_path: str 
                 font = fitting_font(value[:100], widths[column] - padding * 2, 22) if 2 <= column < len(row) - 1 else body_font
                 draw.text((x + widths[column] / 2, y + row_height / 2), value[:100], fill="#202124", font=font, anchor="mm")
                 x += widths[column]
+            if group_name == "master" and row_index > 0 and rows[row_index - 1][0] == "直邀" and row[0] == "1":
+                draw.line((0, y, sum(widths) - 1, y), fill="#1f4e78", width=4)
         y += row_height + 10
     output = Path(output_path)
     output.parent.mkdir(parents=True, exist_ok=True)
