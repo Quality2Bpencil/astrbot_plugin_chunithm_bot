@@ -24,7 +24,13 @@ class ChunithmBot(Star):
         data_root = Path(get_astrbot_data_path())
         self.res_mgr = ResourceManager("astrbot_plugin_chunithm_bot", data_root)
         self.img_gen = ImageGenerator("astrbot_plugin_chunithm_bot", self.res_mgr, data_root)
-        self.web_server = OAuthWebServer(self.res_mgr)
+        # Flask 只监听本机的 5001 端口；公网 HTTPS 由宝塔 Nginx
+        # 反向代理到 http://127.0.0.1:5001，避免 Flask 与 Nginx 抢占端口。
+        self.web_server = OAuthWebServer(
+            self.res_mgr,
+            host="127.0.0.1",
+            port=5001,
+        )
         asyncio.create_task(self.initialize())
     
     async def initialize(self):

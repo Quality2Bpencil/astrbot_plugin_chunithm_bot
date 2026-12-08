@@ -12,7 +12,7 @@ from .resource_manager import ResourceManager
 class OAuthWebServer:
     """OAuth Web 服务器类"""
     
-    def __init__(self, resource_manager, host='0.0.0.0', port=5000):
+    def __init__(self, resource_manager, host='127.0.0.1', port=5001):
         """
         初始化 Web 服务器
         
@@ -74,7 +74,10 @@ class OAuthWebServer:
         
         self.server_thread = threading.Thread(target=run, daemon=True)
         self.server_thread.start()
-        logger.info(f"✅ Web 服务器已启动，访问 http://{self.host}:{self.port}")
+        logger.info(
+            f"✅ OAuth 回调服务已启动（内部地址 http://{self.host}:{self.port}，"
+            "公网 HTTPS 地址由宝塔 Nginx 提供）"
+        )
     
     def stop(self):
         """停止 Web 服务器"""
