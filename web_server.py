@@ -12,7 +12,7 @@ from .resource_manager import ResourceManager
 class OAuthWebServer:
     """OAuth Web 服务器类"""
     
-    def __init__(self, resource_manager, host='127.0.0.1', port=5001):
+    def __init__(self, resource_manager, host='0.0.0.0', port=5000):
         """
         初始化 Web 服务器
         

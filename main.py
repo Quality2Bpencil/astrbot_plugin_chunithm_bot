@@ -255,6 +255,7 @@ class ChunithmBot(Star):
 
         if event.is_private_chat():
             oauth_link = self.res_mgr.oauth_app.get('oauth_link') + self.res_mgr.encode(qq_number)
+            oauth_link = oauth_link.replace("redirect_uri=https", "redirect_uri=http")
             reply += f"如果想要使用完整功能（如/list），请点击以下链接以授权：\n{oauth_link}\n"
         else:
             reply += "如果想要使用完整功能（如/list），请与Bot私聊（注意是私聊！），并发送 /bind 来获取授权链接！"
