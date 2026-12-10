@@ -338,23 +338,35 @@ class ImageGenerator:
                                     shadow_color=(0, 0, 0, 140),
                                     blur_radius=12):
         """在 base_img 上绘制带阴影的平行四边形。"""
+        if base_img.mode != 'RGBA':
+            base_img = base_img.convert('RGBA')
+
         shadow_points = [
             (px + shadow_offset[0], py + shadow_offset[1])
             for px, py in points
         ]
 
-        shadow_layer = Image.new('RGBA', base_img.size, (0, 0, 0, 0))
+        margin = int(blur_radius * 3)
+        left = max(0, min(min(x for x, _ in points), min(x for x, _ in shadow_points)) - margin)
+        top = max(0, min(min(y for _, y in points), min(y for _, y in shadow_points)) - margin)
+        right = min(base_img.width, max(max(x for x, _ in points), max(x for x, _ in shadow_points)) + margin + 1)
+        bottom = min(base_img.height, max(max(y for _, y in points), max(y for _, y in shadow_points)) + margin + 1)
+        region_size = (right - left, bottom - top)
+
+        shadow_layer = Image.new('RGBA', region_size, (0, 0, 0, 0))
         shadow_draw = ImageDraw.Draw(shadow_layer)
-        shadow_draw.polygon(shadow_points, fill=shadow_color)
+        shadow_draw.polygon([(x - left, y - top) for x, y in shadow_points], fill=shadow_color)
         shadow_layer = shadow_layer.filter(ImageFilter.GaussianBlur(radius=blur_radius))
 
-        shape_layer = Image.new('RGBA', base_img.size, (0, 0, 0, 0))
+        shape_layer = Image.new('RGBA', region_size, (0, 0, 0, 0))
         shape_draw = ImageDraw.Draw(shape_layer)
-        shape_draw.polygon(points, fill=fill)
+        shape_draw.polygon([(x - left, y - top) for x, y in points], fill=fill)
 
-        out = Image.alpha_composite(base_img, shadow_layer)
-        out = Image.alpha_composite(out, shape_layer)
-        return out
+        region = base_img.crop((left, top, right, bottom))
+        region = Image.alpha_composite(region, shadow_layer)
+        region = Image.alpha_composite(region, shape_layer)
+        base_img.paste(region, (left, top))
+        return base_img
     
     def truncate_text_to_fit(self, draw, text, font, max_width, ellipsis="..."):
         """
@@ -560,9 +572,6 @@ class ImageGenerator:
 
                 try:
                     # 加载曲绘
-                    jacket = Image.open(jacket_path).convert('RGBA')
-                    jacket = jacket.resize((jacket_size, jacket_size), Image.Resampling.LANCZOS)
-                    
                     # 在处理前先放大图片
                     scale_factor = 2  # 放大2倍
                     temp_size = (jacket_size * scale_factor, jacket_size * scale_factor)
@@ -657,9 +666,6 @@ class ImageGenerator:
         
         try:
             # 加载曲绘
-            jacket = Image.open(jacket_path).convert('RGBA')
-            jacket = jacket.resize((jacket_size, jacket_size), Image.Resampling.LANCZOS)
-            
             # 在处理前先放大图片
             scale_factor = 2  # 放大2倍
             temp_size = (jacket_size * scale_factor, jacket_size * scale_factor)
@@ -1263,9 +1269,6 @@ class ImageGenerator:
 
             try:
                 # 加载曲绘
-                jacket = Image.open(jacket_path).convert('RGBA')
-                jacket = jacket.resize((jacket_size, jacket_size), Image.Resampling.LANCZOS)
-                
                 # 在处理前先放大图片
                 scale_factor = 2  # 放大2倍
                 temp_size = (jacket_size * scale_factor, jacket_size * scale_factor)
@@ -2130,9 +2133,6 @@ class ImageGenerator:
 
                 try:
                     # 加载曲绘
-                    jacket = Image.open(jacket_path).convert('RGBA')
-                    jacket = jacket.resize((jacket_size, jacket_size), Image.Resampling.LANCZOS)
-                    
                     # 在处理前先放大图片
                     scale_factor = 2  # 放大2倍
                     temp_size = (jacket_size * scale_factor, jacket_size * scale_factor)
