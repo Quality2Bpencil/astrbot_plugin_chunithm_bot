@@ -218,10 +218,17 @@ class ImageGenerator:
         shape_w = max(1, x2 - x1)
         shape_h = max(1, y2 - y1)
 
-        shadow_layer = Image.new('RGBA', base_img.size, (0, 0, 0, 0))
+        margin = int(blur_radius * 3)
+        left = max(0, min(x1, x1 + shadow_offset[0]) - margin)
+        top = max(0, min(y1, y1 + shadow_offset[1]) - margin)
+        right = min(base_img.width, max(x2, x2 + shadow_offset[0]) + margin)
+        bottom = min(base_img.height, max(y2, y2 + shadow_offset[1]) + margin)
+        region_size = (right - left, bottom - top)
+
+        shadow_layer = Image.new('RGBA', region_size, (0, 0, 0, 0))
         shadow_draw = ImageDraw.Draw(shadow_layer)
-        sx = x1 + shadow_offset[0]
-        sy = y1 + shadow_offset[1]
+        sx = x1 + shadow_offset[0] - left
+        sy = y1 + shadow_offset[1] - top
         shadow_draw.rounded_rectangle(
             (sx, sy, sx + shape_w, sy + shape_h),
             radius=radius,
@@ -229,13 +236,15 @@ class ImageGenerator:
         )
         shadow_layer = shadow_layer.filter(ImageFilter.GaussianBlur(radius=blur_radius))
 
-        shape_layer = Image.new('RGBA', base_img.size, (0, 0, 0, 0))
+        shape_layer = Image.new('RGBA', region_size, (0, 0, 0, 0))
         shape_draw = ImageDraw.Draw(shape_layer)
-        shape_draw.rounded_rectangle((x1, y1, x2, y2), radius=radius, fill=fill)
+        shape_draw.rounded_rectangle((x1 - left, y1 - top, x2 - left, y2 - top), radius=radius, fill=fill)
 
-        out = Image.alpha_composite(base_img, shadow_layer)
-        out = Image.alpha_composite(out, shape_layer)
-        return out
+        region = base_img.crop((left, top, right, bottom))
+        region = Image.alpha_composite(region, shadow_layer)
+        region = Image.alpha_composite(region, shape_layer)
+        base_img.paste(region, (left, top))
+        return base_img
 
     def draw_shadow_gradient_rounded_rect(
         self,
@@ -250,23 +259,38 @@ class ImageGenerator:
         shadow_color=(0, 0, 0, 120),
         shadow_blur=12
     ):
+        if base_img.mode != "RGBA":
+            base_img = base_img.convert("RGBA")
+
         x1, y1, x2, y2 = xy
         w = max(1, x2 - x1)
         h = max(1, y2 - y1)
 
-        # 1) 阴影层
-        shadow_layer = Image.new("RGBA", base_img.size, (0, 0, 0, 0))
-        sd = ImageDraw.Draw(shadow_layer)
+        # Limit shadow work to the card bounds and the blur's visible extent.
+        margin = int(shadow_blur * 3)
         sx1 = x1 + shadow_offset[0]
         sy1 = y1 + shadow_offset[1]
         sx2 = x2 + shadow_offset[0]
         sy2 = y2 + shadow_offset[1]
-        sd.rounded_rectangle((sx1, sy1, sx2, sy2), radius=radius, fill=shadow_color)
+        left = max(0, min(x1, sx1) - margin)
+        top = max(0, min(y1, sy1) - margin)
+        right = min(base_img.width, max(x2, sx2) + margin)
+        bottom = min(base_img.height, max(y2, sy2) + margin)
+        region_size = (right - left, bottom - top)
+
+        # 1) 阴影层
+        shadow_layer = Image.new("RGBA", region_size, (0, 0, 0, 0))
+        sd = ImageDraw.Draw(shadow_layer)
+        sd.rounded_rectangle(
+            (sx1 - left, sy1 - top, sx2 - left, sy2 - top),
+            radius=radius,
+            fill=shadow_color
+        )
         shadow_layer = shadow_layer.filter(ImageFilter.GaussianBlur(shadow_blur))
 
         # 2) 渐变填充层（先做矩形渐变）
         grad = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-        gp = grad.load()
+        grad_draw = ImageDraw.Draw(grad)
 
         c = max(0.0, min(1.0, transition_center))
         tw = max(0.001, min(1.0, transition_width))
@@ -286,26 +310,28 @@ class ImageGenerator:
                 # smoothstep，让过渡更自然
                 k = u * u * (3 - 2 * u)
 
-            r = int(top_color[0] * (1 - k) + bottom_color[0] * k)
-            g = int(top_color[1] * (1 - k) + bottom_color[1] * k)
-            b = int(top_color[2] * (1 - k) + bottom_color[2] * k)
-            a = int(top_color[3] * (1 - k) + bottom_color[3] * k)
-
-            for xx in range(w):
-                gp[xx, yy] = (r, g, b, a)
+            color = (
+                int(top_color[0] * (1 - k) + bottom_color[0] * k),
+                int(top_color[1] * (1 - k) + bottom_color[1] * k),
+                int(top_color[2] * (1 - k) + bottom_color[2] * k),
+                int(top_color[3] * (1 - k) + bottom_color[3] * k),
+            )
+            grad_draw.line((0, yy, w - 1, yy), fill=color)
 
         # 3) 圆角蒙版裁切
         mask = Image.new("L", (w, h), 0)
         md = ImageDraw.Draw(mask)
         md.rounded_rectangle((0, 0, w, h), radius=radius, fill=255)
 
-        shape_layer = Image.new("RGBA", base_img.size, (0, 0, 0, 0))
-        shape_layer.paste(grad, (x1, y1), mask)
+        shape_layer = Image.new("RGBA", region_size, (0, 0, 0, 0))
+        shape_layer.paste(grad, (x1 - left, y1 - top), mask)
 
         # 合成：底图 + 阴影 + 形状
-        out = Image.alpha_composite(base_img.convert("RGBA"), shadow_layer)
-        out = Image.alpha_composite(out, shape_layer)
-        return out
+        region = base_img.crop((left, top, right, bottom)).convert("RGBA")
+        region = Image.alpha_composite(region, shadow_layer)
+        region = Image.alpha_composite(region, shape_layer)
+        base_img.paste(region, (left, top))
+        return base_img
 
     def draw_shadow_parallelogram(self, base_img, points, fill,
                                     shadow_offset=(8, 8),
