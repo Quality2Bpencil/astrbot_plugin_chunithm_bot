@@ -1,5 +1,11 @@
 # Ku2uka Bot 使用指南
 
+## 单曲信息图片资源
+
+单曲信息页使用 `data/plugin_data/astrbot_plugin_chunithm_bot/bgs/general_bg.png` 作为背景，标题、面板、边框和难度标签由代码绘制，自动适配四谱及含 ULTIMA 的五谱布局，不再需要 `song_info_bg_1.png` 和 `song_info_bg_2.png`，也不绘制作者水印。
+
+字体放在同级 `fonts` 目录：`OPPO Sans 4.0.ttf`（需支持 Regular、Medium、SemiBold 字重）、`LINESeedJP_TTF_Bd.ttf` 和 `LXGWWenKai-Medium.ttf`。
+
 ## 账号绑定
 
 目前只支持落雪 (https://maimai.lxns.net)。
