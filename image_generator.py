@@ -927,7 +927,7 @@ class ImageGenerator:
             canvas.alpha_composite(shadow)
             draw.text(position, text, font=font, fill='white', anchor=anchor)
 
-        label((630, 174), top_title, rating_label_font)
+        label((630, 178 if best30_only else 174), top_title, rating_label_font)
         for top, title, left_color, right_color in [
             (270, 'Best 30', green, purple),
             (1483, 'New 20', purple, green),
