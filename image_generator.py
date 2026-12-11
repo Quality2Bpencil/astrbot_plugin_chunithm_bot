@@ -836,15 +836,38 @@ class ImageGenerator:
         ImageDraw.Draw(mask).polygon([(x - left, y - top) for x, y in points], fill=255)
         canvas.paste(gradient, (left, top), mask)
 
-    def _create_b30_background(self, rating_possession="normal", rating=0.0):
+    def _rating_bar_layout(self, title, value, label_x):
+        """统一字号，并按可见文字宽度计算数字中心、分隔线和右边界。"""
+        fonts = []
+        for size in (46, 56, 40):
+            font = ImageFont.truetype(self.fonts_dir / 'OPPO Sans 4.0.ttf', size)
+            font.set_variation_by_name('Bold')
+            fonts.append(font)
+        digits = int(value * 10000 + 1e-10)
+        large = f"{digits // 10000}.{digits // 100 % 100:02d}"
+        small = f"{digits % 100:02d}"
+        lb = fonts[1].getbbox(large, anchor='ls')
+        sb = fonts[2].getbbox(small, anchor='ls')
+        offset = fonts[1].getlength(large) + 3
+        width = max(lb[2], offset + sb[2]) - min(lb[0], offset + sb[0])
+        label_right = label_x + fonts[0].getlength(title)
+        number_left = label_right + 32
+        return number_left + width / 2, math.ceil(number_left + width + 40), round(label_right + 16)
+
+    def _create_b30_background(self, rating_possession="normal", rating=0.0, best30_only=False, best30_title="Best 30", section_ratings=(0.0, 0.0)):
         """将横版背景逆时针旋转，动态绘制 B30/N20 模板。"""
         background_path = self.bgs_dir / 'verse_bg.png'
         if background_path.exists():
             with Image.open(background_path) as background:
-                canvas = background.convert('RGBA').transpose(Image.Transpose.ROTATE_90)
-                canvas = canvas.resize((1800, 2400), Image.Resampling.LANCZOS)
+                canvas = background.convert('RGBA')
+                if not best30_only:
+                    canvas = canvas.transpose(Image.Transpose.ROTATE_90)
+                canvas = ImageOps.fit(
+                    canvas, (1800, 1430 if best30_only else 2400),
+                    method=Image.Resampling.LANCZOS, centering=(0.5, 0.5),
+                )
         else:
-            canvas = Image.new('RGBA', (1800, 2400), (20, 20, 30, 255))
+            canvas = Image.new('RGBA', (1800, 1430 if best30_only else 2400), (20, 20, 30, 255))
 
         green = (0, 204, 107, 255)
         purple = (165, 89, 255, 255)
@@ -881,7 +904,10 @@ class ImageGenerator:
             if rating_hundredths < upper:
                 rating_color = color
                 break
-        gradient_panel([(600, 137), (1036, 137), (1014, 211), (578, 211)],
+        top_title = best30_title if best30_only else 'Rating'
+        _, rating_right, _ = self._rating_bar_layout(top_title, rating, 630)
+        gradient_panel([(600, 137), (rating_right + 11, 137),
+                        (rating_right - 11, 211), (578, 211)],
                        palettes[rating_color])
         gradient_panel([(86, 89), (620, 89), (583, 211), (50, 211)],
                        palettes.get(rating_possession, palettes['normal']))
@@ -894,18 +920,18 @@ class ImageGenerator:
         rating_label_font = ImageFont.truetype(self.fonts_dir / 'OPPO Sans 4.0.ttf', 46)
         rating_label_font.set_variation_by_name('Bold')
 
-        def label(position, text, font):
+        def label(position, text, font, anchor='lm'):
             shadow = Image.new('RGBA', canvas.size)
             ImageDraw.Draw(shadow).text((position[0] + 1, position[1] + 1), text, font=font,
-                      fill=(0, 0, 0, 65), anchor='lm')
+                      fill=(0, 0, 0, 65), anchor=anchor)
             canvas.alpha_composite(shadow)
-            draw.text(position, text, font=font, fill='white', anchor='lm')
+            draw.text(position, text, font=font, fill='white', anchor=anchor)
 
-        label((630, 174), 'Rating', rating_label_font)
+        label((630, 174), top_title, rating_label_font)
         for top, title, left_color, right_color in [
             (270, 'Best 30', green, purple),
             (1483, 'New 20', purple, green),
-        ]:
+        ][:0 if best30_only else 2]:
             canvas = self.draw_shadow_parallelogram(
                 canvas, [(688, top), (1115, top), (1097, top + 60), (670, top + 60)],
                 fill=right_color, shadow_offset=(2, 3), blur_radius=7,
@@ -916,16 +942,16 @@ class ImageGenerator:
             label((707, top + 31), title, label_font)
 
         # 与成绩数据使用相同的列距、行距和 New 20 偏移。
-        for index in range(50):
+        for index in range(30 if best30_only else 50):
             x = 25 + (index % 5) * 353
-            y = 377 + (index // 5) * 182 + (123 if index >= 30 else 0)
+            y = (277 if best30_only else 377) + (index // 5) * 182 + (123 if index >= 30 else 0)
             canvas = self.draw_shadow_rounded_rect(
                 canvas, (x, y, x + 335, y + 137), radius=18, fill='white',
                 shadow_offset=(2, 4), shadow_color=(20, 35, 40, 100), blur_radius=7,
             )
         return canvas
 
-    async def create_b30_image(self, songs_data, player_name="CHUNITHM", output_path=None, rating_possession="normal"):
+    async def create_b30_image(self, songs_data, player_name="CHUNITHM", output_path=None, rating_possession="normal", best30_only=False, best30_title="Best 30"):
         """
         生成曲目信息图片（复用基础函数）
         """
@@ -947,7 +973,11 @@ class ImageGenerator:
         b30 /= 30
         n20 /= 20
         b50 /= 50
-        canvas = self._create_b30_background(rating_possession, b50)
+        if best30_only:
+            # 单区榜单只使用实际展示的 30 张成绩，空位计零。
+            b50 = sum(int(song.get('rating', 0) * 100 + 1e-10) / 100
+                      for song in songs_data.get('bests', [])[:30]) / 30
+        canvas = self._create_b30_background(rating_possession, b50, best30_only, best30_title, (b30, n20))
         
         jacket_size = 140
         jacket_radius = 15
@@ -981,9 +1011,12 @@ class ImageGenerator:
             text=unicodedata.normalize("NFKC", player_name), position=(name_x, name_y),
             font=name_font, color='black', anchor='mm',
         )]
-        numbers = (rating_parts(b50, 890, 196, 56, 40)
-                   + rating_parts(b30, 999, 319, 48, 38)
-                   + rating_parts(n20, 999, 1532, 48, 38))
+        top_center = self._rating_bar_layout(best30_title if best30_only else 'Rating', b50, 630)[0]
+        numbers = (rating_parts(b50, top_center, 196, 56, 40)
+                   + rating_parts(b30, 993, 319, 48, 38)
+                   + rating_parts(n20, 993, 1532, 48, 38))
+        if best30_only:
+            numbers = numbers[:2]
         for item in numbers:
             canvas = self.draw_blurred_text(
                 canvas, item['position'], item['text'], item['font'],
@@ -1032,14 +1065,12 @@ class ImageGenerator:
         p8_x0, p8_y0 = p7_x0 - width, p7_y0
 
         index = 0
-        new_dy = 0
+        new_dy = -100 if best30_only else 0
 
-        if 'bests' not in songs_data:
-            songs_data['bests'] = []
-        while len(songs_data['bests']) < 30:
-            songs_data['bests'].append(None)
-
-        for song in songs_data.get('bests', []) + songs_data.get('new_bests', []):
+        bests = list(songs_data.get('bests', []))[:30]
+        bests += [None] * (30 - len(bests))
+        new_bests = [] if best30_only else list(songs_data.get('new_bests', []))[:20]
+        for song in bests + new_bests:
             # New 20 要再往下一点
             if index == 30:
                 new_dy = 123
