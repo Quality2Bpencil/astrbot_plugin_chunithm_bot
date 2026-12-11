@@ -274,8 +274,13 @@ class ChunithmBot(Star):
         if friend_code is None:
             return "你还未绑定你的账号！", None
         data = await self.res_mgr.get_b30(friend_code)
+        error = self._get_query_error_message(data)
+        if error:
+            return error, None
+        if data is None:
+            return "暂时无法获取 B30 成绩，请稍后重试。", None
         player = await self.res_mgr.get_player(friend_code)
-        if data is None or player is None:
+        if player is None:
             return "你的账号数据异常！", None
         image_path = await self.img_gen.create_b30_image(
             data, player_name=player.get("name", "CHUNITHM"),
