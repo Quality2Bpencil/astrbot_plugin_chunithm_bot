@@ -1,6 +1,7 @@
 import os
 import random
 import string
+from collections import OrderedDict
 from PIL import Image, ImageColor, ImageDraw, ImageFilter, ImageFont, ImageOps
 from pathlib import Path
 import math
@@ -29,6 +30,39 @@ class ImageGenerator:
         self.bgs_dir.mkdir(exist_ok=True)
         self.fonts_dir = self.plugins_dir / "fonts"
         self.fonts_dir.mkdir(exist_ok=True)
+        self._jacket_cache = OrderedDict()
+        self._jacket_cache_bytes = 0
+        self._jacket_cache_limit = 32 * 1024 * 1024
+
+    def _render_jacket(self, jacket_path, size, radius, blur=6, opacity=110):
+        """缓存处理后的曲绘；文件更新或绘制参数变化时重新生成。"""
+        path = Path(jacket_path).resolve()
+        stat = path.stat()
+        key = (str(path), stat.st_mtime_ns, stat.st_size, size, radius, blur, opacity)
+        cached = self._jacket_cache.get(key)
+        if cached is not None:
+            self._jacket_cache.move_to_end(key)
+            return cached.copy()
+
+        with Image.open(path) as source:
+            jacket = source.convert('RGBA')
+        jacket = jacket.resize((size * 2, size * 2), Image.Resampling.LANCZOS)
+        rendered = self.add_rounded_corner_with_outer_blur(
+            jacket, corner_radius=radius * 2, blur_radius=blur * 2,
+            shadow_opacity=opacity,
+        ).resize((size, size), Image.Resampling.LANCZOS)
+
+        # 只缓存最终 RGBA 小图，按像素字节限制容量，淘汰最久未使用项。
+        image_bytes = rendered.width * rendered.height * 4
+        if image_bytes <= self._jacket_cache_limit:
+            while self._jacket_cache_bytes + image_bytes > self._jacket_cache_limit:
+                _, oldest = self._jacket_cache.popitem(last=False)
+                self._jacket_cache_bytes -= oldest.width * oldest.height * 4
+                oldest.close()
+            self._jacket_cache[key] = rendered
+            self._jacket_cache_bytes += image_bytes
+            return rendered.copy()
+        return rendered
 
     def save_compact_webp(self, image: Image.Image, output_path):
         """优先保存为 WebP 以减小体积；失败时回退到 PNG。"""
@@ -218,10 +252,17 @@ class ImageGenerator:
         shape_w = max(1, x2 - x1)
         shape_h = max(1, y2 - y1)
 
-        shadow_layer = Image.new('RGBA', base_img.size, (0, 0, 0, 0))
+        margin = int(blur_radius * 3)
+        left = max(0, min(x1, x1 + shadow_offset[0]) - margin)
+        top = max(0, min(y1, y1 + shadow_offset[1]) - margin)
+        right = min(base_img.width, max(x2, x2 + shadow_offset[0]) + margin)
+        bottom = min(base_img.height, max(y2, y2 + shadow_offset[1]) + margin)
+        region_size = (right - left, bottom - top)
+
+        shadow_layer = Image.new('RGBA', region_size, (0, 0, 0, 0))
         shadow_draw = ImageDraw.Draw(shadow_layer)
-        sx = x1 + shadow_offset[0]
-        sy = y1 + shadow_offset[1]
+        sx = x1 + shadow_offset[0] - left
+        sy = y1 + shadow_offset[1] - top
         shadow_draw.rounded_rectangle(
             (sx, sy, sx + shape_w, sy + shape_h),
             radius=radius,
@@ -229,13 +270,15 @@ class ImageGenerator:
         )
         shadow_layer = shadow_layer.filter(ImageFilter.GaussianBlur(radius=blur_radius))
 
-        shape_layer = Image.new('RGBA', base_img.size, (0, 0, 0, 0))
+        shape_layer = Image.new('RGBA', region_size, (0, 0, 0, 0))
         shape_draw = ImageDraw.Draw(shape_layer)
-        shape_draw.rounded_rectangle((x1, y1, x2, y2), radius=radius, fill=fill)
+        shape_draw.rounded_rectangle((x1 - left, y1 - top, x2 - left, y2 - top), radius=radius, fill=fill)
 
-        out = Image.alpha_composite(base_img, shadow_layer)
-        out = Image.alpha_composite(out, shape_layer)
-        return out
+        region = base_img.crop((left, top, right, bottom))
+        region = Image.alpha_composite(region, shadow_layer)
+        region = Image.alpha_composite(region, shape_layer)
+        base_img.paste(region, (left, top))
+        return base_img
 
     def draw_shadow_gradient_rounded_rect(
         self,
@@ -250,23 +293,38 @@ class ImageGenerator:
         shadow_color=(0, 0, 0, 120),
         shadow_blur=12
     ):
+        if base_img.mode != "RGBA":
+            base_img = base_img.convert("RGBA")
+
         x1, y1, x2, y2 = xy
         w = max(1, x2 - x1)
         h = max(1, y2 - y1)
 
-        # 1) 阴影层
-        shadow_layer = Image.new("RGBA", base_img.size, (0, 0, 0, 0))
-        sd = ImageDraw.Draw(shadow_layer)
+        # Limit shadow work to the card bounds and the blur's visible extent.
+        margin = int(shadow_blur * 3)
         sx1 = x1 + shadow_offset[0]
         sy1 = y1 + shadow_offset[1]
         sx2 = x2 + shadow_offset[0]
         sy2 = y2 + shadow_offset[1]
-        sd.rounded_rectangle((sx1, sy1, sx2, sy2), radius=radius, fill=shadow_color)
+        left = max(0, min(x1, sx1) - margin)
+        top = max(0, min(y1, sy1) - margin)
+        right = min(base_img.width, max(x2, sx2) + margin)
+        bottom = min(base_img.height, max(y2, sy2) + margin)
+        region_size = (right - left, bottom - top)
+
+        # 1) 阴影层
+        shadow_layer = Image.new("RGBA", region_size, (0, 0, 0, 0))
+        sd = ImageDraw.Draw(shadow_layer)
+        sd.rounded_rectangle(
+            (sx1 - left, sy1 - top, sx2 - left, sy2 - top),
+            radius=radius,
+            fill=shadow_color
+        )
         shadow_layer = shadow_layer.filter(ImageFilter.GaussianBlur(shadow_blur))
 
         # 2) 渐变填充层（先做矩形渐变）
         grad = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-        gp = grad.load()
+        grad_draw = ImageDraw.Draw(grad)
 
         c = max(0.0, min(1.0, transition_center))
         tw = max(0.001, min(1.0, transition_width))
@@ -286,49 +344,63 @@ class ImageGenerator:
                 # smoothstep，让过渡更自然
                 k = u * u * (3 - 2 * u)
 
-            r = int(top_color[0] * (1 - k) + bottom_color[0] * k)
-            g = int(top_color[1] * (1 - k) + bottom_color[1] * k)
-            b = int(top_color[2] * (1 - k) + bottom_color[2] * k)
-            a = int(top_color[3] * (1 - k) + bottom_color[3] * k)
-
-            for xx in range(w):
-                gp[xx, yy] = (r, g, b, a)
+            color = (
+                int(top_color[0] * (1 - k) + bottom_color[0] * k),
+                int(top_color[1] * (1 - k) + bottom_color[1] * k),
+                int(top_color[2] * (1 - k) + bottom_color[2] * k),
+                int(top_color[3] * (1 - k) + bottom_color[3] * k),
+            )
+            grad_draw.line((0, yy, w - 1, yy), fill=color)
 
         # 3) 圆角蒙版裁切
         mask = Image.new("L", (w, h), 0)
         md = ImageDraw.Draw(mask)
         md.rounded_rectangle((0, 0, w, h), radius=radius, fill=255)
 
-        shape_layer = Image.new("RGBA", base_img.size, (0, 0, 0, 0))
-        shape_layer.paste(grad, (x1, y1), mask)
+        shape_layer = Image.new("RGBA", region_size, (0, 0, 0, 0))
+        shape_layer.paste(grad, (x1 - left, y1 - top), mask)
 
         # 合成：底图 + 阴影 + 形状
-        out = Image.alpha_composite(base_img.convert("RGBA"), shadow_layer)
-        out = Image.alpha_composite(out, shape_layer)
-        return out
+        region = base_img.crop((left, top, right, bottom)).convert("RGBA")
+        region = Image.alpha_composite(region, shadow_layer)
+        region = Image.alpha_composite(region, shape_layer)
+        base_img.paste(region, (left, top))
+        return base_img
 
     def draw_shadow_parallelogram(self, base_img, points, fill,
                                     shadow_offset=(8, 8),
                                     shadow_color=(0, 0, 0, 140),
                                     blur_radius=12):
         """在 base_img 上绘制带阴影的平行四边形。"""
+        if base_img.mode != 'RGBA':
+            base_img = base_img.convert('RGBA')
+
         shadow_points = [
             (px + shadow_offset[0], py + shadow_offset[1])
             for px, py in points
         ]
 
-        shadow_layer = Image.new('RGBA', base_img.size, (0, 0, 0, 0))
+        margin = int(blur_radius * 3)
+        left = max(0, min(min(x for x, _ in points), min(x for x, _ in shadow_points)) - margin)
+        top = max(0, min(min(y for _, y in points), min(y for _, y in shadow_points)) - margin)
+        right = min(base_img.width, max(max(x for x, _ in points), max(x for x, _ in shadow_points)) + margin + 1)
+        bottom = min(base_img.height, max(max(y for _, y in points), max(y for _, y in shadow_points)) + margin + 1)
+        region_size = (right - left, bottom - top)
+
+        shadow_layer = Image.new('RGBA', region_size, (0, 0, 0, 0))
         shadow_draw = ImageDraw.Draw(shadow_layer)
-        shadow_draw.polygon(shadow_points, fill=shadow_color)
+        shadow_draw.polygon([(x - left, y - top) for x, y in shadow_points], fill=shadow_color)
         shadow_layer = shadow_layer.filter(ImageFilter.GaussianBlur(radius=blur_radius))
 
-        shape_layer = Image.new('RGBA', base_img.size, (0, 0, 0, 0))
+        shape_layer = Image.new('RGBA', region_size, (0, 0, 0, 0))
         shape_draw = ImageDraw.Draw(shape_layer)
-        shape_draw.polygon(points, fill=fill)
+        shape_draw.polygon([(x - left, y - top) for x, y in points], fill=fill)
 
-        out = Image.alpha_composite(base_img, shadow_layer)
-        out = Image.alpha_composite(out, shape_layer)
-        return out
+        region = base_img.crop((left, top, right, bottom))
+        region = Image.alpha_composite(region, shadow_layer)
+        region = Image.alpha_composite(region, shape_layer)
+        base_img.paste(region, (left, top))
+        return base_img
     
     def truncate_text_to_fit(self, draw, text, font, max_width, ellipsis="..."):
         """
@@ -533,27 +605,9 @@ class ImageGenerator:
                 jacket_y = top_y + bg_y0 + (index // col_num) * bg_spacing_y + 12
 
                 try:
-                    # 加载曲绘
-                    jacket = Image.open(jacket_path).convert('RGBA')
-                    jacket = jacket.resize((jacket_size, jacket_size), Image.Resampling.LANCZOS)
-                    
-                    # 在处理前先放大图片
-                    scale_factor = 2  # 放大2倍
-                    temp_size = (jacket_size * scale_factor, jacket_size * scale_factor)
-                    jacket = Image.open(jacket_path).convert('RGBA')
-                    jacket = jacket.resize(temp_size, Image.Resampling.LANCZOS)  # 使用高质量的缩放
-
-                    # 处理圆角和阴影
-                    jacket_with_shadow = self.add_rounded_corner_with_outer_blur(
-                        jacket,
-                        corner_radius=jacket_radius * scale_factor,  # 圆角半径也相应放大
-                        blur_radius=6 * scale_factor,
-                        shadow_opacity=110
+                    jacket_with_shadow = self._render_jacket(
+                        jacket_path, jacket_size, jacket_radius
                     )
-
-                    # 最后再缩小回目标尺寸
-                    final_size = (jacket_size, jacket_size)
-                    jacket_with_shadow = jacket_with_shadow.resize(final_size, Image.Resampling.LANCZOS)
 
                     # 计算偏移（因为有扩展区域）
                     blur_extension = 6 * 3  # blur_radius * 3
@@ -630,27 +684,9 @@ class ImageGenerator:
         jacket_y = 257
         
         try:
-            # 加载曲绘
-            jacket = Image.open(jacket_path).convert('RGBA')
-            jacket = jacket.resize((jacket_size, jacket_size), Image.Resampling.LANCZOS)
-            
-            # 在处理前先放大图片
-            scale_factor = 2  # 放大2倍
-            temp_size = (jacket_size * scale_factor, jacket_size * scale_factor)
-            jacket = Image.open(jacket_path).convert('RGBA')
-            jacket = jacket.resize(temp_size, Image.Resampling.LANCZOS)  # 使用高质量的缩放
-
-            # 处理圆角和阴影
-            jacket_with_shadow = self.add_rounded_corner_with_outer_blur(
-                jacket,
-                corner_radius=jacket_radius * scale_factor,  # 圆角半径也相应放大
-                blur_radius=5 * scale_factor,
-                shadow_opacity=180
+            jacket_with_shadow = self._render_jacket(
+                jacket_path, jacket_size, jacket_radius, blur=5, opacity=180
             )
-
-            # 最后再缩小回目标尺寸
-            final_size = (jacket_size, jacket_size)
-            jacket_with_shadow = jacket_with_shadow.resize(final_size, Image.Resampling.LANCZOS)
 
             # 计算偏移（因为有扩展区域）
             blur_extension = 5 * 3  # blur_radius * 3
@@ -1236,27 +1272,9 @@ class ImageGenerator:
             jacket_y = jacket_y0 + (index // 5) * delta_y + new_dy
 
             try:
-                # 加载曲绘
-                jacket = Image.open(jacket_path).convert('RGBA')
-                jacket = jacket.resize((jacket_size, jacket_size), Image.Resampling.LANCZOS)
-                
-                # 在处理前先放大图片
-                scale_factor = 2  # 放大2倍
-                temp_size = (jacket_size * scale_factor, jacket_size * scale_factor)
-                jacket = Image.open(jacket_path).convert('RGBA')
-                jacket = jacket.resize(temp_size, Image.Resampling.LANCZOS)  # 使用高质量的缩放
-
-                # 处理圆角和阴影
-                jacket_with_shadow = self.add_rounded_corner_with_outer_blur(
-                    jacket,
-                    corner_radius=jacket_radius * scale_factor,  # 圆角半径也相应放大
-                    blur_radius=6 * scale_factor,
-                    shadow_opacity=110
+                jacket_with_shadow = self._render_jacket(
+                    jacket_path, jacket_size, jacket_radius
                 )
-
-                # 最后再缩小回目标尺寸
-                final_size = (jacket_size, jacket_size)
-                jacket_with_shadow = jacket_with_shadow.resize(final_size, Image.Resampling.LANCZOS)
 
                 # 计算偏移（因为有扩展区域）
                 blur_extension = 6 * 3  # blur_radius * 3
@@ -2103,27 +2121,9 @@ class ImageGenerator:
                 jacket_y = top_y + bg_y0 + (index // col_num) * bg_spacing_y + 12
 
                 try:
-                    # 加载曲绘
-                    jacket = Image.open(jacket_path).convert('RGBA')
-                    jacket = jacket.resize((jacket_size, jacket_size), Image.Resampling.LANCZOS)
-                    
-                    # 在处理前先放大图片
-                    scale_factor = 2  # 放大2倍
-                    temp_size = (jacket_size * scale_factor, jacket_size * scale_factor)
-                    jacket = Image.open(jacket_path).convert('RGBA')
-                    jacket = jacket.resize(temp_size, Image.Resampling.LANCZOS)  # 使用高质量的缩放
-
-                    # 处理圆角和阴影
-                    jacket_with_shadow = self.add_rounded_corner_with_outer_blur(
-                        jacket,
-                        corner_radius=jacket_radius * scale_factor,  # 圆角半径也相应放大
-                        blur_radius=6 * scale_factor,
-                        shadow_opacity=110
+                    jacket_with_shadow = self._render_jacket(
+                        jacket_path, jacket_size, jacket_radius
                     )
-
-                    # 最后再缩小回目标尺寸
-                    final_size = (jacket_size, jacket_size)
-                    jacket_with_shadow = jacket_with_shadow.resize(final_size, Image.Resampling.LANCZOS)
 
                     # 计算偏移（因为有扩展区域）
                     blur_extension = 6 * 3  # blur_radius * 3
