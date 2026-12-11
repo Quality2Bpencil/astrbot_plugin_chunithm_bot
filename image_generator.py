@@ -1,6 +1,7 @@
 import os
 import random
 import string
+from collections import OrderedDict
 from PIL import Image, ImageColor, ImageDraw, ImageFilter, ImageFont, ImageOps
 from pathlib import Path
 import math
@@ -29,6 +30,39 @@ class ImageGenerator:
         self.bgs_dir.mkdir(exist_ok=True)
         self.fonts_dir = self.plugins_dir / "fonts"
         self.fonts_dir.mkdir(exist_ok=True)
+        self._jacket_cache = OrderedDict()
+        self._jacket_cache_bytes = 0
+        self._jacket_cache_limit = 32 * 1024 * 1024
+
+    def _render_jacket(self, jacket_path, size, radius, blur=6, opacity=110):
+        """缓存处理后的曲绘；文件更新或绘制参数变化时重新生成。"""
+        path = Path(jacket_path).resolve()
+        stat = path.stat()
+        key = (str(path), stat.st_mtime_ns, stat.st_size, size, radius, blur, opacity)
+        cached = self._jacket_cache.get(key)
+        if cached is not None:
+            self._jacket_cache.move_to_end(key)
+            return cached.copy()
+
+        with Image.open(path) as source:
+            jacket = source.convert('RGBA')
+        jacket = jacket.resize((size * 2, size * 2), Image.Resampling.LANCZOS)
+        rendered = self.add_rounded_corner_with_outer_blur(
+            jacket, corner_radius=radius * 2, blur_radius=blur * 2,
+            shadow_opacity=opacity,
+        ).resize((size, size), Image.Resampling.LANCZOS)
+
+        # 只缓存最终 RGBA 小图，按像素字节限制容量，淘汰最久未使用项。
+        image_bytes = rendered.width * rendered.height * 4
+        if image_bytes <= self._jacket_cache_limit:
+            while self._jacket_cache_bytes + image_bytes > self._jacket_cache_limit:
+                _, oldest = self._jacket_cache.popitem(last=False)
+                self._jacket_cache_bytes -= oldest.width * oldest.height * 4
+                oldest.close()
+            self._jacket_cache[key] = rendered
+            self._jacket_cache_bytes += image_bytes
+            return rendered.copy()
+        return rendered
 
     def save_compact_webp(self, image: Image.Image, output_path):
         """优先保存为 WebP 以减小体积；失败时回退到 PNG。"""
@@ -571,24 +605,9 @@ class ImageGenerator:
                 jacket_y = top_y + bg_y0 + (index // col_num) * bg_spacing_y + 12
 
                 try:
-                    # 加载曲绘
-                    # 在处理前先放大图片
-                    scale_factor = 2  # 放大2倍
-                    temp_size = (jacket_size * scale_factor, jacket_size * scale_factor)
-                    jacket = Image.open(jacket_path).convert('RGBA')
-                    jacket = jacket.resize(temp_size, Image.Resampling.LANCZOS)  # 使用高质量的缩放
-
-                    # 处理圆角和阴影
-                    jacket_with_shadow = self.add_rounded_corner_with_outer_blur(
-                        jacket,
-                        corner_radius=jacket_radius * scale_factor,  # 圆角半径也相应放大
-                        blur_radius=6 * scale_factor,
-                        shadow_opacity=110
+                    jacket_with_shadow = self._render_jacket(
+                        jacket_path, jacket_size, jacket_radius
                     )
-
-                    # 最后再缩小回目标尺寸
-                    final_size = (jacket_size, jacket_size)
-                    jacket_with_shadow = jacket_with_shadow.resize(final_size, Image.Resampling.LANCZOS)
 
                     # 计算偏移（因为有扩展区域）
                     blur_extension = 6 * 3  # blur_radius * 3
@@ -665,24 +684,9 @@ class ImageGenerator:
         jacket_y = 257
         
         try:
-            # 加载曲绘
-            # 在处理前先放大图片
-            scale_factor = 2  # 放大2倍
-            temp_size = (jacket_size * scale_factor, jacket_size * scale_factor)
-            jacket = Image.open(jacket_path).convert('RGBA')
-            jacket = jacket.resize(temp_size, Image.Resampling.LANCZOS)  # 使用高质量的缩放
-
-            # 处理圆角和阴影
-            jacket_with_shadow = self.add_rounded_corner_with_outer_blur(
-                jacket,
-                corner_radius=jacket_radius * scale_factor,  # 圆角半径也相应放大
-                blur_radius=5 * scale_factor,
-                shadow_opacity=180
+            jacket_with_shadow = self._render_jacket(
+                jacket_path, jacket_size, jacket_radius, blur=5, opacity=180
             )
-
-            # 最后再缩小回目标尺寸
-            final_size = (jacket_size, jacket_size)
-            jacket_with_shadow = jacket_with_shadow.resize(final_size, Image.Resampling.LANCZOS)
 
             # 计算偏移（因为有扩展区域）
             blur_extension = 5 * 3  # blur_radius * 3
@@ -1268,24 +1272,9 @@ class ImageGenerator:
             jacket_y = jacket_y0 + (index // 5) * delta_y + new_dy
 
             try:
-                # 加载曲绘
-                # 在处理前先放大图片
-                scale_factor = 2  # 放大2倍
-                temp_size = (jacket_size * scale_factor, jacket_size * scale_factor)
-                jacket = Image.open(jacket_path).convert('RGBA')
-                jacket = jacket.resize(temp_size, Image.Resampling.LANCZOS)  # 使用高质量的缩放
-
-                # 处理圆角和阴影
-                jacket_with_shadow = self.add_rounded_corner_with_outer_blur(
-                    jacket,
-                    corner_radius=jacket_radius * scale_factor,  # 圆角半径也相应放大
-                    blur_radius=6 * scale_factor,
-                    shadow_opacity=110
+                jacket_with_shadow = self._render_jacket(
+                    jacket_path, jacket_size, jacket_radius
                 )
-
-                # 最后再缩小回目标尺寸
-                final_size = (jacket_size, jacket_size)
-                jacket_with_shadow = jacket_with_shadow.resize(final_size, Image.Resampling.LANCZOS)
 
                 # 计算偏移（因为有扩展区域）
                 blur_extension = 6 * 3  # blur_radius * 3
@@ -2132,24 +2121,9 @@ class ImageGenerator:
                 jacket_y = top_y + bg_y0 + (index // col_num) * bg_spacing_y + 12
 
                 try:
-                    # 加载曲绘
-                    # 在处理前先放大图片
-                    scale_factor = 2  # 放大2倍
-                    temp_size = (jacket_size * scale_factor, jacket_size * scale_factor)
-                    jacket = Image.open(jacket_path).convert('RGBA')
-                    jacket = jacket.resize(temp_size, Image.Resampling.LANCZOS)  # 使用高质量的缩放
-
-                    # 处理圆角和阴影
-                    jacket_with_shadow = self.add_rounded_corner_with_outer_blur(
-                        jacket,
-                        corner_radius=jacket_radius * scale_factor,  # 圆角半径也相应放大
-                        blur_radius=6 * scale_factor,
-                        shadow_opacity=110
+                    jacket_with_shadow = self._render_jacket(
+                        jacket_path, jacket_size, jacket_radius
                     )
-
-                    # 最后再缩小回目标尺寸
-                    final_size = (jacket_size, jacket_size)
-                    jacket_with_shadow = jacket_with_shadow.resize(final_size, Image.Resampling.LANCZOS)
 
                     # 计算偏移（因为有扩展区域）
                     blur_extension = 6 * 3  # blur_radius * 3
