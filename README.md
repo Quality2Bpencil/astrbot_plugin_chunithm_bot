@@ -2,7 +2,7 @@
 
 ## 单曲信息图片资源
 
-单曲信息页使用 `data/plugin_data/astrbot_plugin_chunithm_bot/bgs/general_bg.png` 作为背景，标题、面板、边框和难度标签由代码绘制，自动适配四谱及含 ULTIMA 的五谱布局，不再需要 `song_info_bg_1.png` 和 `song_info_bg_2.png`，也不绘制作者水印。
+单曲信息页使用 `data/plugin_data/astrbot_plugin_chunithm_bot/bgs/verse_bg.png`（图三）作为背景，标题、面板、边框和难度标签由代码绘制，自动适配四谱及含 ULTIMA 的五谱布局，不再需要 `song_info_bg_1.png` 和 `song_info_bg_2.png`，也不绘制作者水印。其他功能使用的 `general_bg.png` 保持不变。
 
 字体放在同级 `fonts` 目录：`OPPO Sans 4.0.ttf`（需支持 Regular、Medium、SemiBold 字重）、`LINESeedJP_TTF_Bd.ttf` 和 `LXGWWenKai-Medium.ttf`。
 
@@ -29,3 +29,7 @@
 | $\text{/max30}$ 或 $\text{/max50}$ | 查询理论 $\text{Rating}$ 表 |
 | <font color=red>$\text{/list}$ [版本、难度或定数]</font> | 查询指定版本、难度或定数的谱面的所有分数 |
 | <font color=red>$\text{/overpower level/version/genre}$</font> | 查询全曲 $\text{OVERPOWER}$ （只计算最高难度谱） <br> 参数为分类（等级，版本，曲目类型），默认为等级 |
+
+## B30 图片资源
+
+B30/N20 图片同样使用 `bgs/verse_bg.png`，代码会将横版背景逆时针旋转 90 度并适配 1800×2400 画布，无需另备竖版背景或 `b30.png`。昵称框、Rating 渐变条、分区标题及 50 张带阴影卡片均动态绘制。

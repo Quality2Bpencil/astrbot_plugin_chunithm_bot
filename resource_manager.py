@@ -777,12 +777,22 @@ class ResourceManager:
 
     async def get_b30(self, friend_code, total_time=10):
         url = f"https://maimai.lxns.net/api/v0/chunithm/player/{friend_code}/bests"
-        data = await self.get_from_developer_api(url=url, total_time=total_time)
+        data = await self.get_from_developer_api(url=url, total_time=total_time, return_error=True)
 
-        if data == None:
+        if self._is_query_error(data):
             logger.error("查询b30失败！")
-        else:
-            logger.info("查询b30成功！")
+            return data
+        if data is None:
+            logger.error("查询b30失败：接口未返回数据")
+            return self._query_error("api_error", "暂时无法获取 B30 成绩，请稍后重试。")
+        if not isinstance(data, dict) or any(
+            not isinstance(data.get(key, []), list)
+            or any(not isinstance(score, dict) for score in data.get(key, []))
+            for key in ('bests', 'new_bests')
+        ):
+            logger.error("查询b30失败：成绩响应格式异常")
+            return self._query_error("api_response_invalid", "落雪返回的 B30 成绩格式异常，请稍后重试。")
+        logger.info("查询b30成功！")
 
         for score in data.get('bests', []):
             if 'id' in score:

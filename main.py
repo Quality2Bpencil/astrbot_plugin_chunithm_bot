@@ -274,10 +274,18 @@ class ChunithmBot(Star):
         if friend_code is None:
             return "你还未绑定你的账号！", None
         data = await self.res_mgr.get_b30(friend_code)
+        error = self._get_query_error_message(data)
+        if error:
+            return error, None
+        if data is None:
+            return "暂时无法获取 B30 成绩，请稍后重试。", None
         player = await self.res_mgr.get_player(friend_code)
-        if data is None or player is None:
+        if player is None:
             return "你的账号数据异常！", None
-        image_path = await self.img_gen.create_b30_image(data, player_name=player.get("name", "CHUNITHM"))
+        image_path = await self.img_gen.create_b30_image(
+            data, player_name=player.get("name", "CHUNITHM"),
+            rating_possession=player.get("rating_possession", "normal"),
+        )
         return None, image_path
 
     @filter.command("help")
@@ -375,7 +383,7 @@ class ChunithmBot(Star):
             if data is None or player is None:
                 yield event.plain_result("没有查询到账号数据，请确认已绑定 QQ 且落雪账号已同步中二节奏成绩。")
                 return
-            image_path = await self.img_gen.create_overpower_image(data=data, player_name=player.get("name", "CHUNITHM"), arg="level")
+            image_path = await self.img_gen.create_overpower_image(data=data, player_name=player.get("name", "CHUNITHM"), arg="level", rating_possession=player.get("rating_possession", "normal"))
             yield self._quoted_image_result(event, image_path)
             self.res_mgr.cleanup_old_files()
         elif parts[1] == 'version' or parts[1] == 'ver':
@@ -388,7 +396,7 @@ class ChunithmBot(Star):
             if data is None or player is None:
                 yield event.plain_result("没有查询到账号数据，请确认已绑定 QQ 且落雪账号已同步中二节奏成绩。")
                 return
-            image_path = await self.img_gen.create_overpower_image(data=data, player_name=player.get("name", "CHUNITHM"), arg="version")
+            image_path = await self.img_gen.create_overpower_image(data=data, player_name=player.get("name", "CHUNITHM"), arg="version", rating_possession=player.get("rating_possession", "normal"))
             yield self._quoted_image_result(event, image_path)
             self.res_mgr.cleanup_old_files()
         elif parts[1] == 'genre' or parts[1] == 'type':
@@ -401,7 +409,7 @@ class ChunithmBot(Star):
             if data is None or player is None:
                 yield event.plain_result("没有查询到账号数据，请确认已绑定 QQ 且落雪账号已同步中二节奏成绩。")
                 return
-            image_path = await self.img_gen.create_overpower_image(data=data, player_name=player.get("name", "CHUNITHM"), arg="genre")
+            image_path = await self.img_gen.create_overpower_image(data=data, player_name=player.get("name", "CHUNITHM"), arg="genre", rating_possession=player.get("rating_possession", "normal"))
             yield self._quoted_image_result(event, image_path)
             self.res_mgr.cleanup_old_files()
         else:
@@ -454,7 +462,7 @@ class ChunithmBot(Star):
                 return
 
             # 调用create_dsb生成图片
-            image_path = await self.img_gen.create_list_image(data=song_list, player_name=player.get("name", "CHUNITHM"))
+            image_path = await self.img_gen.create_list_image(data=song_list, player_name=player.get("name", "CHUNITHM"), rating_possession=player.get("rating_possession", "normal"))
             
             # 检查图片是否生成成功
             if image_path and os.path.exists(image_path):
