@@ -831,6 +831,8 @@ class ResourceManager:
         sss_cnt = {}
 
         for song in self.songs:
+            if song.get('disabled') is True:
+                continue
             # 紫谱
             if len(song.get("difficulties", [{}])) == 4:
                 level = song.get("difficulties", [{}])[3].get("level", '0')
@@ -869,7 +871,7 @@ class ResourceManager:
         
         for score in data:
             song_id = score.get('id', 9999)
-            if song_id not in self.song_map or song_id >= 8000: # 防止删除曲的成绩引发bug，WE谱不计入榜单
+            if song_id not in self.song_map or song_id >= 8000 or self.song_map[song_id].get('disabled') is True: # 防止删除曲的成绩引发bug，WE谱不计入榜单
                 continue
             level_index = score.get('level_index')
             overpower = self.calc_overpower(score)
@@ -981,6 +983,8 @@ class ResourceManager:
         sss_cnt = {}
 
         for song in self.songs:
+            if song.get('disabled') is True:
+                continue
             # 紫谱
             if len(song.get("difficulties", [{}])) == 4:
                 version = song.get("difficulties", [{}])[3].get("version", '0')
@@ -1019,7 +1023,7 @@ class ResourceManager:
         
         for score in data:
             song_id = score.get('id', 9999)
-            if song_id not in self.song_map or song_id >= 8000: # 防止删除曲的成绩引发bug，WE谱不计入榜单
+            if song_id not in self.song_map or song_id >= 8000 or self.song_map[song_id].get('disabled') is True: # 防止删除曲的成绩引发bug，WE谱不计入榜单
                 continue
             level_index = score.get('level_index')
             overpower = self.calc_overpower(score)
@@ -1131,6 +1135,8 @@ class ResourceManager:
         sss_cnt = {}
 
         for song in self.songs:
+            if song.get('disabled') is True:
+                continue
             # 紫谱
             if len(song.get("difficulties", [{}])) == 4:
                 genre = song.get("genre", '未知')
@@ -1166,11 +1172,12 @@ class ResourceManager:
                 all_cnt[genre] += 1
 
         genre_list = ["流行 & 动漫", "niconico", "东方Project", "其他游戏", "彩绿", "音击舞萌", "原创"]
+        genre_list = [genre for genre in genre_list if genre in total_op]
         op_list = {} # 防止有重复的成绩，dict的格式为：song_id: (overpower, full_combo, rank)
         
         for score in data:
             song_id = score.get('id', 9999)
-            if song_id not in self.song_map or song_id >= 8000: # 防止删除曲的成绩引发bug，WE谱不计入榜单
+            if song_id not in self.song_map or song_id >= 8000 or self.song_map[song_id].get('disabled') is True: # 防止删除曲的成绩引发bug，WE谱不计入榜单
                 continue
             level_index = score.get('level_index')
             overpower = self.calc_overpower(score)
@@ -1490,6 +1497,8 @@ class ResourceManager:
             const -= 0.1
 
         for song in self.songs:
+            if song.get('disabled') is True:
+                continue
             song_id = song.get('id', 9999)
             title = song.get('title', 'UNKNOWN')
             if song_id >= 8000: # WE谱
@@ -1521,7 +1530,7 @@ class ResourceManager:
 
         for score in data:
             song_id = score.get('id', 9999)
-            if song_id not in self.song_map or song_id >= 8000: # 防止删除曲的成绩引发bug，WE谱不计入榜单
+            if song_id not in self.song_map or song_id >= 8000 or self.song_map[song_id].get('disabled') is True: # 防止删除曲的成绩引发bug，WE谱不计入榜单
                 continue
             level_index = score.get('level_index', 0)
             const = self.song_map[song_id]['difficulties'][level_index].get('level_value', 0)
@@ -1671,6 +1680,8 @@ class ResourceManager:
             level -= 1
 
         for song in self.songs:
+            if song.get('disabled') is True:
+                continue
             song_id = song.get('id', 9999)
             if song_id >= 8000: # WE谱
                 continue
@@ -1703,7 +1714,7 @@ class ResourceManager:
 
         for score in data:
             song_id = score.get('id', 9999)
-            if song_id not in self.song_map or song_id >= 8000: # 防止删除曲的成绩引发bug，WE谱不计入榜单
+            if song_id not in self.song_map or song_id >= 8000 or self.song_map[song_id].get('disabled') is True: # 防止删除曲的成绩引发bug，WE谱不计入榜单
                 continue
             level_index = score.get('level_index', 0)
             level = self.song_map[song_id]['difficulties'][level_index].get('level', "0")

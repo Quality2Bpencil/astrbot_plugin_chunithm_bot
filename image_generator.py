@@ -2,6 +2,7 @@ import os
 import random
 import string
 from collections import OrderedDict
+from datetime import date
 from PIL import Image, ImageColor, ImageDraw, ImageFilter, ImageFont, ImageOps
 from pathlib import Path
 import math
@@ -649,34 +650,71 @@ class ImageGenerator:
         return str(output_path)
 
     async def create_song_info_image(self, song_data, output_path=None):
-        """
-        生成曲目信息图片（复用基础函数）
-        """
-
-        if len(song_data['difficulties'])>=5: # 有黑谱
-            background_path = self.bgs_dir / 'song_info_bg_1.png'
-        else: # 没黑谱
-            background_path = self.bgs_dir / 'song_info_bg_2.png'
-        
-        jacket_path = await self.res_mgr.get_jacket(song_data.get('id', 2353)) # 其实2353是幻想即兴曲（
-        
-        # 画布尺寸
-        canvas_width = 1600
-        canvas_height = 1200
-        
-        # 加载背景图片
-        if background_path and os.path.exists(background_path):
-            # 加载背景图片并调整到画布大小
-            background = Image.open(background_path).convert('RGBA')
-            background = background.resize((canvas_width, canvas_height), Image.Resampling.LANCZOS)
-            canvas = background.copy()
+        """使用通用背景动态绘制曲目信息，兼容四谱和 ULTIMA 五谱布局。"""
+        background_path = self.bgs_dir / 'general_bg.png'
+        if background_path.exists():
+            with Image.open(background_path) as background:
+                canvas = background.convert('RGBA').resize(
+                    (1600, 1200), Image.Resampling.LANCZOS
+                )
         else:
-            # 没有背景图片，使用纯色背景
-            canvas = Image.new('RGB', (canvas_width, canvas_height), (20, 20, 30))
+            canvas = Image.new('RGBA', (1600, 1200), (20, 20, 30, 255))
 
-        # 创建绘图对象（使用RGBA模式支持透明度）
-        draw = ImageDraw.Draw(canvas, 'RGBA')
-        
+        # 模板的边框、标题和标签都由代码生成，不再依赖两张预制底图。
+        purple = (165, 89, 255, 255)
+        canvas = self.draw_shadow_rounded_rect(
+            canvas, (80, 207, 1520, 1130), 104, purple,
+            shadow_offset=(0, 0), shadow_color=(15, 25, 30, 160), blur_radius=10,
+        )
+        draw = ImageDraw.Draw(canvas)
+        draw.rounded_rectangle((93, 220, 1507, 1117), radius=91, fill='white')
+        canvas = self.draw_shadow_parallelogram(
+            canvas, [(636, 56), (990, 56), (966, 137), (612, 137)],
+            fill='white', shadow_offset=(0, 0),
+            shadow_color=(15, 25, 30, 150), blur_radius=6,
+        )
+        draw = ImageDraw.Draw(canvas)
+        draw.polygon([(636, 56), (649, 56), (625, 137), (612, 137)], fill=(0, 230, 107))
+        draw.polygon([(977, 56), (990, 56), (966, 137), (953, 137)], fill=purple)
+
+        def oppo(size, weight):
+            font = ImageFont.truetype(self.fonts_dir / 'OPPO Sans 4.0.ttf', size)
+            font.set_variation_by_name(weight)
+            return font
+
+        draw.text((800, 97), '曲目信息', font=oppo(46, 'SemiBold'), fill='black', anchor='mm')
+        disabled = song_data.get('disabled') is True
+        if disabled:
+            canvas = self.draw_shadow_parallelogram(
+                canvas, [(1250, 68), (1480, 68), (1460, 133), (1230, 133)],
+                fill=(255, 245, 245, 255), shadow_offset=(2, 3),
+                shadow_color=(80, 25, 35, 120), blur_radius=6,
+            )
+            draw = ImageDraw.Draw(canvas)
+            draw.polygon([(1250, 68), (1262, 68), (1242, 133), (1230, 133)],
+                         fill=(190, 45, 55))
+            draw.polygon([(1468, 68), (1480, 68), (1460, 133), (1448, 133)],
+                         fill=(190, 45, 55))
+            draw.text((1355, 100), '已删除', font=oppo(34, 'SemiBold'),
+                      fill=(175, 35, 45), anchor='mm')
+
+        # 使用曲目级首次配信日期，避免误用新增 ULTIMA 的配信日期。
+        release_date = song_data.get('release_date')
+        try:
+            if not isinstance(release_date, str) or len(release_date) != 10:
+                raise ValueError('Missing or invalid release date')
+            release_date = date.fromisoformat(release_date).isoformat()
+        except ValueError:
+            release_date = '未知'
+        draw.text((1430, 1050), f'国服配信日期：{release_date}',
+                  font=oppo(32, 'Regular'), fill=(80, 80, 90), anchor='rt')
+
+        label_font = oppo(25, 'Regular')
+        for x, label in [(410, 'ID'), (592, 'BPM'), (784, '分类'), (1007, '所属版本')]:
+            draw.polygon([(x - 11, 406), (x - 5, 406), (x - 12, 429), (x - 18, 429)], fill='black')
+            draw.text((x, 409), label, font=label_font, fill='black', anchor='lt')
+
+        jacket_path = await self.res_mgr.get_jacket(song_data.get('id', 2353))
         # ========== 曲绘部分 ==========
         jacket_size = 250
         jacket_radius = 50
@@ -687,6 +725,10 @@ class ImageGenerator:
             jacket_with_shadow = self._render_jacket(
                 jacket_path, jacket_size, jacket_radius, blur=5, opacity=180
             )
+            if disabled:
+                alpha = jacket_with_shadow.getchannel('A')
+                jacket_with_shadow = ImageOps.grayscale(jacket_with_shadow).convert('RGBA')
+                jacket_with_shadow.putalpha(alpha)
 
             # 计算偏移（因为有扩展区域）
             blur_extension = 5 * 3  # blur_radius * 3
@@ -708,297 +750,58 @@ class ImageGenerator:
                         "No Image", fill=(100, 100, 100))
             canvas.paste(text_img, (jacket_x, jacket_y), text_img)
 
-        # 处理曲名
         title_font = ImageFont.truetype(self.fonts_dir / 'LINESeedJP_TTF_Bd.ttf', 70)
-        title_text = self.truncate_text_to_fit(draw, song_data.get('title'), title_font, 1050)
-
-        # 处理曲师
         artist_font = ImageFont.truetype(self.fonts_dir / 'LXGWWenKai-Medium.ttf', 38)
-        artist_text = self.truncate_text_to_fit(draw, song_data.get('artist'), artist_font, 1050)
-
-        # 处理info
-        info_font = ImageFont.truetype(self.fonts_dir / 'OPPO Sans 4.0.ttf', 36)
-        info_font.set_variation_by_name('Medium')
-
-        # 处理定数和物量数字
-        num_font = ImageFont.truetype(self.fonts_dir / 'OPPO Sans 4.0.ttf', 45)
-        num_font.set_variation_by_name('SemiBold')
-
-        # 处理谱师
+        info_font = oppo(36, 'Medium')
+        num_font = oppo(45, 'SemiBold')
+        row_font = oppo(28, 'Medium')
         nd_font = ImageFont.truetype(self.fonts_dir / 'LINESeedJP_TTF_Bd.ttf', 34)
-        exp_nd_text = self.truncate_text_to_fit(draw, song_data['difficulties'][2].get('note_designer', '未知'), nd_font, 700)
-        mas_nd_text = self.truncate_text_to_fit(draw, song_data['difficulties'][3].get('note_designer', '未知'), nd_font, 700)
-        if len(song_data['difficulties'])>=5:
-            ult_nd_text = self.truncate_text_to_fit(draw, song_data['difficulties'][4].get('note_designer', '未知'), nd_font, 700)
-        
-        # 文字信息
-        if len(song_data['difficulties'])>=5:
-            # 有黑谱
-            text_data = [
-                {
-                    # 曲名
-                    'text': self.trans_title(title_text),
-                    'position': (390, 237),
-                    'font': title_font,
-                    'color': 'black',
-                },
-                {
-                    # 曲师
-                    'text': artist_text,
-                    'position': (390, 339),
-                    'font': artist_font,
-                    'color': 'black',
-                },
-                {
-                    # ID
-                    'text': str(song_data.get('id', '未知')),
-                    'position': (410, 435),
-                    'font': info_font,
-                    'color': 'black',
-                },
-                {
-                    # BPM
-                    'text': str(song_data.get('bpm', '未知')),
-                    'position': (592, 435),
-                    'font': info_font,
-                    'color': 'black',
-                },
-                {
-                    # 分类
-                    'text': song_data.get('genre', '未知'),
-                    'position': (784, 435),
-                    'font': info_font,
-                    'color': 'black',
-                },
-                {
-                    # 版本
-                    'text': self.res_mgr.version_map.get(song_data.get('version', 0), '未知'),
-                    'position': (1007, 435),
-                    'font': info_font,
-                    'color': 'black',
-                },
-                {
-                    # BASIC定数
-                    'text': f"{song_data['difficulties'][0].get('level_value', 0):.1f}",
-                    'position': (203, 1037),
-                    'font': num_font,
-                    'color': 'black',
-                },
-                {
-                    # ADVANCED定数
-                    'text': f"{song_data['difficulties'][1].get('level_value', 0):.1f}",
-                    'position': (203, 914),
-                    'font': num_font,
-                    'color': 'black',
-                },
-                {
-                    # EXPERT定数
-                    'text': f"{song_data['difficulties'][2].get('level_value', 0):.1f}",
-                    'position': (203, 792),
-                    'font': num_font,
-                    'color': 'black',
-                },
-                {
-                    # MASTER定数
-                    'text': f"{song_data['difficulties'][3].get('level_value', 0):.1f}",
-                    'position': (203, 668),
-                    'font': num_font,
-                    'color': 'black',
-                },
-                {
-                    # ULTIMA定数
-                    'text': f"{song_data['difficulties'][4].get('level_value', 0):.1f}",
-                    'position': (205, 546),
-                    'font': num_font,
-                    'color': 'black',
-                },
-                {
-                    # BASIC物量
-                    'text': str(song_data['difficulties'][0].get('notes', {}).get('total', 0)),
-                    'position': (500, 1037),
-                    'font': num_font,
-                    'color': 'black',
-                },
-                {
-                    # ADVANVED物量
-                    'text': str(song_data['difficulties'][1].get('notes', {}).get('total', 0)),
-                    'position': (500, 914),
-                    'font': num_font,
-                    'color': 'black',
-                },
-                {
-                    # EXPERT物量
-                    'text': str(song_data['difficulties'][2].get('notes', {}).get('total', 0)),
-                    'position': (500, 792),
-                    'font': num_font,
-                    'color': 'black',
-                },
-                {
-                    # MASTER物量
-                    'text': str(song_data['difficulties'][3].get('notes', {}).get('total', 0)),
-                    'position': (500, 668),
-                    'font': num_font,
-                    'color': 'black',
-                },
-                {
-                    # ULTIMA物量
-                    'text': str(song_data['difficulties'][4].get('notes', {}).get('total', 0)),
-                    'position': (500, 546),
-                    'font': num_font,
-                    'color': 'black',
-                },
-                {
-                    # EXPERT谱师
-                    'text': exp_nd_text,
-                    'position': (795, 794),
-                    'font': nd_font,
-                    'color': 'black',
-                },
-                {
-                    # MASTER谱师
-                    'text': mas_nd_text,
-                    'position': (795, 670),
-                    'font': nd_font,
-                    'color': 'black',
-                },
-                {
-                    # ULTIMA谱师
-                    'text': ult_nd_text,
-                    'position': (795, 548),
-                    'font': nd_font,
-                    'color': 'black',
-                },
-            ]
-        else:
-            # 没黑谱
-            delta_y = 72
-            text_data = [
-                {
-                    # 曲名
-                    'text': self.trans_title(title_text),
-                    'position': (390, 237),
-                    'font': title_font,
-                    'color': 'black',
-                },
-                {
-                    # 曲师
-                    'text': artist_text,
-                    'position': (390, 339),
-                    'font': artist_font,
-                    'color': 'black',
-                },
-                {
-                    # ID
-                    'text': str(song_data.get('id', '未知')),
-                    'position': (410, 435),
-                    'font': info_font,
-                    'color': 'black',
-                },
-                {
-                    # BPM
-                    'text': str(song_data.get('bpm', '未知')),
-                    'position': (592, 435),
-                    'font': info_font,
-                    'color': 'black',
-                },
-                {
-                    # 分类
-                    'text': song_data.get('genre', '未知'),
-                    'position': (784, 435),
-                    'font': info_font,
-                    'color': 'black',
-                },
-                {
-                    # 版本
-                    'text': self.res_mgr.version_map.get(song_data.get('version', 0), '未知'),
-                    'position': (1007, 435),
-                    'font': info_font,
-                    'color': 'black',
-                },
-                {
-                    # BASIC定数
-                    'text': f"{song_data['difficulties'][0].get('level_value', 0):.1f}",
-                    'position': (203, 1037-delta_y),
-                    'font': num_font,
-                    'color': 'black',
-                },
-                {
-                    # ADVANCED定数
-                    'text': f"{song_data['difficulties'][1].get('level_value', 0):.1f}",
-                    'position': (203, 914-delta_y),
-                    'font': num_font,
-                    'color': 'black',
-                },
-                {
-                    # EXPERT定数
-                    'text': f"{song_data['difficulties'][2].get('level_value', 0):.1f}",
-                    'position': (203, 792-delta_y),
-                    'font': num_font,
-                    'color': 'black',
-                },
-                {
-                    # MASTER定数
-                    'text': f"{song_data['difficulties'][3].get('level_value', 0):.1f}",
-                    'position': (203, 668-delta_y),
-                    'font': num_font,
-                    'color': 'black',
-                },
-                {
-                    # BASIC物量
-                    'text': str(song_data['difficulties'][0].get('notes', {}).get('total', 0)),
-                    'position': (500, 1037-delta_y),
-                    'font': num_font,
-                    'color': 'black',
-                },
-                {
-                    # ADVANVED物量
-                    'text': str(song_data['difficulties'][1].get('notes', {}).get('total', 0)),
-                    'position': (500, 914-delta_y),
-                    'font': num_font,
-                    'color': 'black',
-                },
-                {
-                    # EXPERT物量
-                    'text': str(song_data['difficulties'][2].get('notes', {}).get('total', 0)),
-                    'position': (500, 792-delta_y),
-                    'font': num_font,
-                    'color': 'black',
-                },
-                {
-                    # MASTER物量
-                    'text': str(song_data['difficulties'][3].get('notes', {}).get('total', 0)),
-                    'position': (500, 668-delta_y),
-                    'font': num_font,
-                    'color': 'black',
-                },
-                {
-                    # EXPERT谱师
-                    'text': exp_nd_text,
-                    'position': (795, 794-delta_y),
-                    'font': nd_font,
-                    'color': 'black',
-                },
-                {
-                    # MASTER谱师
-                    'text': mas_nd_text,
-                    'position': (795, 670-delta_y),
-                    'font': nd_font,
-                    'color': 'black',
-                },
-            ]
+        title = self.truncate_text_to_fit(draw, song_data.get('title', '未知'), title_font, 1050)
+        artist = self.truncate_text_to_fit(draw, song_data.get('artist', '未知'), artist_font, 1050)
+        draw.text((390, 237), self.trans_title(title), font=title_font, fill='black')
+        draw.text((390, 339), artist, font=artist_font, fill='black')
+        for x, value in [
+            (410, song_data.get('id', '未知')),
+            (592, song_data.get('bpm', '未知')),
+            (784, song_data.get('genre', '未知')),
+            (1007, self.res_mgr.version_map.get(song_data.get('version', 0), '未知')),
+        ]:
+            draw.text((x, 435), str(value), font=info_font, fill='black')
 
-        # 添加文字
-        for item in text_data:
-            draw.text(item['position'], item['text'], 
-                    fill=item['color'], font=item['font'])
-        
-        # 保存图片
+        difficulties = song_data['difficulties']
+        has_ultima = len(difficulties) >= 5
+        # 保持原模板的数据坐标，两种布局共用一套绘制逻辑。
+        rows = [
+            ('BASIC', (0, 176, 80), 1037),
+            ('ADVANCED', (255, 192, 0), 914),
+            ('EXPERT', (255, 0, 0), 792),
+            ('MASTER', purple, 668),
+            ('ULTIMA', (0, 0, 0), 546),
+        ]
+        for index, (label, color, value_y) in enumerate(rows[:5 if has_ultima else 4]):
+            if index >= len(difficulties):
+                break
+            if not has_ultima:
+                value_y -= 72
+            label_y = value_y - 35
+            draw.polygon([(177, label_y - 1), (202, label_y - 1),
+                          (177, label_y + 80), (152, label_y + 80)], fill=color)
+            draw.text((207, label_y + 4), label, font=row_font, fill=color, anchor='lt')
+            draw.text((500, label_y + 4), '物量', font=row_font, fill='black', anchor='lt')
+            difficulty = difficulties[index]
+            draw.text((203, value_y), f"{difficulty.get('level_value', 0):.1f}", font=num_font, fill='black')
+            draw.text((500, value_y), str(difficulty.get('notes', {}).get('total', 0)), font=num_font, fill='black')
+            if index >= 2:
+                draw.text((795, label_y + 4), '谱师', font=row_font, fill='black', anchor='lt')
+                designer = self.truncate_text_to_fit(
+                    draw, difficulty.get('note_designer', '未知'), nd_font, 700
+                )
+                draw.text((795, value_y + 2), designer, font=nd_font, fill='black')
+
         if output_path is None:
             random_name = ''.join(random.choices(string.ascii_letters + string.digits, k=8))
             output_path = self.temp_dir / f"song_info_{random_name}.webp"
-        
-        output_path = self.save_compact_webp(canvas, output_path)
-        return str(output_path)
+        return str(self.save_compact_webp(canvas, output_path))
 
     async def create_b30_image(self, songs_data, player_name="CHUNITHM", output_path=None):
         """
