@@ -13,6 +13,20 @@ import unicodedata
 from .resource_manager import ResourceManager
 
 class ImageGenerator:
+    RATING_PALETTES = {
+        'normal': [(255, 255, 255), (255, 255, 255)],
+        'green': [(30, 155, 90), (65, 205, 115)],
+        'orange': [(220, 120, 25), (255, 175, 60)],
+        'red': [(200, 45, 65), (245, 95, 100)],
+        'purple': [(130, 65, 205), (185, 110, 240)],
+        'copper': [(153, 85, 49), (218, 158, 111), (162, 95, 57)],
+        'silver': [(115, 130, 148), (206, 215, 225), (125, 141, 160)],
+        'gold': [(188, 135, 24), (248, 215, 99), (195, 146, 34)],
+        'platina': [(235, 199, 95), (255, 247, 196), (245, 215, 124)],
+        'rainbow_light': [(245, 160, 175), (250, 220, 145), (175, 225, 185), (155, 210, 240), (205, 175, 235)],
+        'rainbow': [(245, 85, 115), (250, 190, 45), (65, 200, 120), (65, 155, 235), (175, 95, 225)],
+    }
+
     def __init__(self, plugin_name: str, resource_manager, data_root: Path):
         """
         初始化图片生成器
@@ -803,7 +817,26 @@ class ImageGenerator:
             output_path = self.temp_dir / f"song_info_{random_name}.webp"
         return str(self.save_compact_webp(canvas, output_path))
 
-    def _create_b30_background(self, rating_possession="normal"):
+    def _fill_name_frame(self, canvas, points, rating_possession):
+        """在已有阴影框上填充玩家领域颜色，普通领域为不透明纯白。"""
+        colors = self.RATING_PALETTES.get(rating_possession, self.RATING_PALETTES['normal'])
+        left, top = min(x for x, y in points), min(y for x, y in points)
+        width = max(x for x, y in points) - left + 1
+        height = max(y for x, y in points) - top + 1
+        gradient = Image.new('RGBA', (width, height))
+        painter = ImageDraw.Draw(gradient)
+        for x in range(width):
+            position = x / max(width - 1, 1) * (len(colors) - 1)
+            segment = min(int(position), len(colors) - 2)
+            t = position - segment
+            color = tuple(round(a * (1 - t) + b * t)
+                          for a, b in zip(colors[segment], colors[segment + 1])) + (255,)
+            painter.line((x, 0, x, height - 1), fill=color)
+        mask = Image.new('L', gradient.size)
+        ImageDraw.Draw(mask).polygon([(x - left, y - top) for x, y in points], fill=255)
+        canvas.paste(gradient, (left, top), mask)
+
+    def _create_b30_background(self, rating_possession="normal", rating=0.0):
         """将横版背景逆时针旋转，动态绘制 B30/N20 模板。"""
         background_path = self.bgs_dir / 'verse_bg.png'
         if background_path.exists():
@@ -816,37 +849,42 @@ class ImageGenerator:
         green = (0, 204, 107, 255)
         purple = (165, 89, 255, 255)
 
-        # Rating 条在昵称框下方，渐变只在小图层内逐列填充。
-        rating_points = [(600, 137), (1036, 137), (1014, 211), (578, 211)]
-        canvas = self.draw_shadow_parallelogram(
-            canvas, rating_points, fill='white', shadow_offset=(2, 3), blur_radius=8,
-        )
-        gradient = Image.new('RGBA', (459, 75))
-        gradient_draw = ImageDraw.Draw(gradient)
-        palettes = {
-            'normal': [(70, 120, 160), (115, 165, 195), (70, 120, 160)],
-            'copper': [(153, 85, 49), (218, 158, 111), (162, 95, 57)],
-            'silver': [(115, 130, 148), (206, 215, 225), (125, 141, 160)],
-            'gold': [(188, 135, 24), (248, 215, 99), (195, 146, 34)],
-            'platina': [(94, 171, 176), (215, 239, 223), (141, 188, 207)],
-            'rainbow': [(255, 100, 120), (255, 224, 60), (70, 202, 180)],
-        }
-        colors = palettes.get(rating_possession, palettes['normal'])
-        for x in range(459):
-            position = x / 458 * 2
-            segment = min(int(position), 1)
-            t = position - segment
-            color = tuple(round(a * (1 - t) + b * t)
-                          for a, b in zip(colors[segment], colors[segment + 1])) + (255,)
-            gradient_draw.line((x, 0, x, 74), fill=color)
-        mask = Image.new('L', gradient.size)
-        ImageDraw.Draw(mask).polygon([(x - 578, y - 137) for x, y in rating_points], fill=255)
-        canvas.paste(gradient, (578, 137), mask)
+        palettes = self.RATING_PALETTES
 
-        canvas = self.draw_shadow_parallelogram(
-            canvas, [(86, 89), (620, 89), (583, 211), (50, 211)],
-            fill='white', shadow_offset=(2, 3), blur_radius=8,
-        )
+        def gradient_panel(points, colors):
+            nonlocal canvas
+            canvas = self.draw_shadow_parallelogram(
+                canvas, points, fill='white', shadow_offset=(2, 3), blur_radius=8,
+            )
+            left, top = min(x for x, y in points), min(y for x, y in points)
+            width = max(x for x, y in points) - left + 1
+            height = max(y for x, y in points) - top + 1
+            gradient = Image.new('RGBA', (width, height))
+            painter = ImageDraw.Draw(gradient)
+            for x in range(width):
+                position = x / max(width - 1, 1) * (len(colors) - 1)
+                segment = min(int(position), len(colors) - 2)
+                t = position - segment
+                color = tuple(round(a * (1 - t) + b * t)
+                              for a, b in zip(colors[segment], colors[segment + 1])) + (255,)
+                painter.line((x, 0, x, height - 1), fill=color)
+            mask = Image.new('L', gradient.size)
+            ImageDraw.Draw(mask).polygon([(x - left, y - top) for x, y in points], fill=255)
+            canvas.paste(gradient, (left, top), mask)
+
+        # 数值颜色与领域颜色独立；按展示精度消除浮点边界误差。
+        rating_hundredths = int(rating * 100 + 1e-10)
+        rating_color = 'rainbow'
+        for upper, color in [(400, 'green'), (700, 'orange'), (1000, 'red'),
+                             (1200, 'purple'), (1325, 'copper'), (1450, 'silver'),
+                             (1525, 'gold'), (1600, 'platina'), (1700, 'rainbow_light')]:
+            if rating_hundredths < upper:
+                rating_color = color
+                break
+        gradient_panel([(600, 137), (1036, 137), (1014, 211), (578, 211)],
+                       palettes[rating_color])
+        gradient_panel([(86, 89), (620, 89), (583, 211), (50, 211)],
+                       palettes.get(rating_possession, palettes['normal']))
         draw = ImageDraw.Draw(canvas)
         draw.polygon([(86, 89), (104, 89), (68, 211), (50, 211)], fill=green)
         draw.polygon([(602, 89), (620, 89), (583, 211), (565, 211)], fill=purple)
@@ -863,7 +901,7 @@ class ImageGenerator:
             canvas.alpha_composite(shadow)
             draw.text(position, text, font=font, fill='white', anchor='lm')
 
-        label((618, 174), 'Rating', rating_label_font)
+        label((630, 174), 'Rating', rating_label_font)
         for top, title, left_color, right_color in [
             (270, 'Best 30', green, purple),
             (1483, 'New 20', purple, green),
@@ -892,7 +930,6 @@ class ImageGenerator:
         生成曲目信息图片（复用基础函数）
         """
 
-        canvas = self._create_b30_background(rating_possession)
 
         # 玩家昵称
         name_font = ImageFont.truetype(self.fonts_dir / 'LINESeedJP_TTF_Bd.ttf', 64)
@@ -910,6 +947,7 @@ class ImageGenerator:
         b30 /= 30
         n20 /= 20
         b50 /= 50
+        canvas = self._create_b30_background(rating_possession, b50)
         
         jacket_size = 140
         jacket_radius = 15
@@ -943,9 +981,9 @@ class ImageGenerator:
             text=unicodedata.normalize("NFKC", player_name), position=(name_x, name_y),
             font=name_font, color='black', anchor='mm',
         )]
-        numbers = (rating_parts(b50, 900, 196, 56, 40)
-                   + rating_parts(b30, 987, 319, 48, 38)
-                   + rating_parts(n20, 987, 1532, 48, 38))
+        numbers = (rating_parts(b50, 890, 196, 56, 40)
+                   + rating_parts(b30, 999, 319, 48, 38)
+                   + rating_parts(n20, 999, 1532, 48, 38))
         for item in numbers:
             canvas = self.draw_blurred_text(
                 canvas, item['position'], item['text'], item['font'],
@@ -1174,7 +1212,7 @@ class ImageGenerator:
         output_path = self.save_compact_webp(canvas, output_path)
         return str(output_path)
     
-    async def create_overpower_image(self, data, player_name="CHUNITHM", arg="level", output_path=None):
+    async def create_overpower_image(self, data, player_name="CHUNITHM", arg="level", output_path=None, rating_possession="normal"):
         background_path = self.bgs_dir / 'general_bg.png'
 
         # 画布尺寸
@@ -1219,6 +1257,7 @@ class ImageGenerator:
             shadow_color=(15, 25, 70, 130),
             blur_radius=10,
         )
+        self._fill_name_frame(canvas, parallelogram_points, rating_possession)
 
         # 圆角矩形底
         bg_x0, bg_y0 = 90, 220
@@ -1514,7 +1553,7 @@ class ImageGenerator:
         output_path = self.save_compact_webp(canvas, output_path)
         return str(output_path)
     
-    async def create_list_image(self, data, player_name="CHUNITHM", output_path=None):
+    async def create_list_image(self, data, player_name="CHUNITHM", output_path=None, rating_possession="normal"):
         background_path = self.bgs_dir / 'general_bg.png'
 
         # 画布尺寸
@@ -1562,6 +1601,7 @@ class ImageGenerator:
             shadow_color=(15, 25, 70, 130),
             blur_radius=10,
         )
+        self._fill_name_frame(canvas, parallelogram_points, rating_possession)
 
         # 玩家昵称
         name_font = ImageFont.truetype(self.fonts_dir / 'LINESeedJP_TTF_Bd.ttf', 64)
