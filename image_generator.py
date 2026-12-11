@@ -651,7 +651,7 @@ class ImageGenerator:
 
     async def create_song_info_image(self, song_data, output_path=None):
         """使用通用背景动态绘制曲目信息，兼容四谱和 ULTIMA 五谱布局。"""
-        background_path = self.bgs_dir / 'general_bg.png'
+        background_path = self.bgs_dir / 'verse_bg.png'
         if background_path.exists():
             with Image.open(background_path) as background:
                 canvas = background.convert('RGBA').resize(
@@ -803,26 +803,96 @@ class ImageGenerator:
             output_path = self.temp_dir / f"song_info_{random_name}.webp"
         return str(self.save_compact_webp(canvas, output_path))
 
-    async def create_b30_image(self, songs_data, player_name="CHUNITHM", output_path=None):
+    def _create_b30_background(self, rating_possession="normal"):
+        """将横版背景逆时针旋转，动态绘制 B30/N20 模板。"""
+        background_path = self.bgs_dir / 'verse_bg.png'
+        if background_path.exists():
+            with Image.open(background_path) as background:
+                canvas = background.convert('RGBA').transpose(Image.Transpose.ROTATE_90)
+                canvas = canvas.resize((1800, 2400), Image.Resampling.LANCZOS)
+        else:
+            canvas = Image.new('RGBA', (1800, 2400), (20, 20, 30, 255))
+
+        green = (0, 204, 107, 255)
+        purple = (165, 89, 255, 255)
+
+        # Rating 条在昵称框下方，渐变只在小图层内逐列填充。
+        rating_points = [(600, 137), (1036, 137), (1014, 211), (578, 211)]
+        canvas = self.draw_shadow_parallelogram(
+            canvas, rating_points, fill='white', shadow_offset=(2, 3), blur_radius=8,
+        )
+        gradient = Image.new('RGBA', (459, 75))
+        gradient_draw = ImageDraw.Draw(gradient)
+        palettes = {
+            'normal': [(70, 120, 160), (115, 165, 195), (70, 120, 160)],
+            'copper': [(153, 85, 49), (218, 158, 111), (162, 95, 57)],
+            'silver': [(115, 130, 148), (206, 215, 225), (125, 141, 160)],
+            'gold': [(188, 135, 24), (248, 215, 99), (195, 146, 34)],
+            'platina': [(94, 171, 176), (215, 239, 223), (141, 188, 207)],
+            'rainbow': [(255, 100, 120), (255, 224, 60), (70, 202, 180)],
+        }
+        colors = palettes.get(rating_possession, palettes['normal'])
+        for x in range(459):
+            position = x / 458 * 2
+            segment = min(int(position), 1)
+            t = position - segment
+            color = tuple(round(a * (1 - t) + b * t)
+                          for a, b in zip(colors[segment], colors[segment + 1])) + (255,)
+            gradient_draw.line((x, 0, x, 74), fill=color)
+        mask = Image.new('L', gradient.size)
+        ImageDraw.Draw(mask).polygon([(x - 578, y - 137) for x, y in rating_points], fill=255)
+        canvas.paste(gradient, (578, 137), mask)
+
+        canvas = self.draw_shadow_parallelogram(
+            canvas, [(86, 89), (620, 89), (583, 211), (50, 211)],
+            fill='white', shadow_offset=(2, 3), blur_radius=8,
+        )
+        draw = ImageDraw.Draw(canvas)
+        draw.polygon([(86, 89), (104, 89), (68, 211), (50, 211)], fill=green)
+        draw.polygon([(602, 89), (620, 89), (583, 211), (565, 211)], fill=purple)
+
+        label_font = ImageFont.truetype(self.fonts_dir / 'OPPO Sans 4.0.ttf', 40)
+        label_font.set_variation_by_name('Bold')
+        rating_label_font = ImageFont.truetype(self.fonts_dir / 'OPPO Sans 4.0.ttf', 46)
+        rating_label_font.set_variation_by_name('Bold')
+
+        def label(position, text, font):
+            shadow = Image.new('RGBA', canvas.size)
+            ImageDraw.Draw(shadow).text((position[0] + 1, position[1] + 1), text, font=font,
+                      fill=(0, 0, 0, 65), anchor='lm')
+            canvas.alpha_composite(shadow)
+            draw.text(position, text, font=font, fill='white', anchor='lm')
+
+        label((618, 174), 'Rating', rating_label_font)
+        for top, title, left_color, right_color in [
+            (270, 'Best 30', green, purple),
+            (1483, 'New 20', purple, green),
+        ]:
+            canvas = self.draw_shadow_parallelogram(
+                canvas, [(688, top), (1115, top), (1097, top + 60), (670, top + 60)],
+                fill=right_color, shadow_offset=(2, 3), blur_radius=7,
+            )
+            draw = ImageDraw.Draw(canvas)
+            draw.polygon([(688, top), (880, top), (862, top + 60), (670, top + 60)], fill=left_color)
+            draw.polygon([(878, top), (885, top), (867, top + 60), (860, top + 60)], fill='white')
+            label((707, top + 31), title, label_font)
+
+        # 与成绩数据使用相同的列距、行距和 New 20 偏移。
+        for index in range(50):
+            x = 25 + (index % 5) * 353
+            y = 377 + (index // 5) * 182 + (123 if index >= 30 else 0)
+            canvas = self.draw_shadow_rounded_rect(
+                canvas, (x, y, x + 335, y + 137), radius=18, fill='white',
+                shadow_offset=(2, 4), shadow_color=(20, 35, 40, 100), blur_radius=7,
+            )
+        return canvas
+
+    async def create_b30_image(self, songs_data, player_name="CHUNITHM", output_path=None, rating_possession="normal"):
         """
         生成曲目信息图片（复用基础函数）
         """
 
-        background_path = self.bgs_dir / 'b30.png'
-        
-        # 画布尺寸
-        canvas_width = 1800
-        canvas_height = 2400
-        
-        # 加载背景图片
-        if background_path and os.path.exists(background_path):
-            # 加载背景图片并调整到画布大小
-            background = Image.open(background_path).convert('RGBA')
-            background = background.resize((canvas_width, canvas_height), Image.Resampling.LANCZOS)
-            canvas = background.copy()
-        else:
-            # 没有背景图片，使用纯色背景
-            canvas = Image.new('RGB', (canvas_width, canvas_height), (20, 20, 30))
+        canvas = self._create_b30_background(rating_possession)
 
         # 玩家昵称
         name_font = ImageFont.truetype(self.fonts_dir / 'LINESeedJP_TTF_Bd.ttf', 64)
@@ -849,165 +919,41 @@ class ImageGenerator:
         delta_x = 353
         delta_y = 182
 
-        # 处理Rating
-        rating_font = ImageFont.truetype(self.fonts_dir / 'OPPO Sans 4.0.ttf', 56)
-        rating_font.set_variation_by_name('Bold')
-        rating_x = 930
-        rating_y = 196
-        rating_text = f"{int(b50 * 100 + 1e-10) / 100:.2f}"
+        # 整组大小数字以实际墨迹边界居中，而非固定小数拼接点。
+        def rating_parts(value, center_x, baseline, large_size, small_size):
+            digits = int(value * 10000 + 1e-10)
+            large_text = f"{digits // 10000}.{digits // 100 % 100:02d}"
+            small_text = f"{digits % 100:02d}"
+            large_font = ImageFont.truetype(self.fonts_dir / 'OPPO Sans 4.0.ttf', large_size)
+            small_font = ImageFont.truetype(self.fonts_dir / 'OPPO Sans 4.0.ttf', small_size)
+            large_font.set_variation_by_name('Bold')
+            small_font.set_variation_by_name('Bold')
+            large_box = large_font.getbbox(large_text, anchor='ls')
+            small_box = small_font.getbbox(small_text, anchor='ls')
+            small_offset = large_font.getlength(large_text) + 3
+            left = min(large_box[0], small_offset + small_box[0])
+            right = max(large_box[2], small_offset + small_box[2])
+            start = center_x - (left + right) / 2
+            return [
+                dict(text=large_text, position=(start, baseline), font=large_font, color='white', anchor='ls'),
+                dict(text=small_text, position=(start + small_offset, baseline), font=small_font, color='white', anchor='ls'),
+            ]
 
-        # Rating的小数点后3~4位
-        rating_mant_font = ImageFont.truetype(self.fonts_dir / 'OPPO Sans 4.0.ttf', 40)
-        rating_mant_font.set_variation_by_name('Bold')
-        rating_mant_x = rating_x + 6
-        rating_mant_y = rating_y
-        rating_mant_text = f"{int(b50 * 10000 + 1e-10) % 100:02d}"
+        text_data = [dict(
+            text=unicodedata.normalize("NFKC", player_name), position=(name_x, name_y),
+            font=name_font, color='black', anchor='mm',
+        )]
+        numbers = (rating_parts(b50, 900, 196, 56, 40)
+                   + rating_parts(b30, 987, 319, 48, 38)
+                   + rating_parts(n20, 987, 1532, 48, 38))
+        for item in numbers:
+            canvas = self.draw_blurred_text(
+                canvas, item['position'], item['text'], item['font'],
+                fill='white', blur_radius=3, blur_color=(0, 0, 0, 100),
+                blur_offset=(1, 1), anchor=item['anchor'],
+            )
+        text_data.extend(numbers)
 
-        # B30 N20
-        rating_small_font = ImageFont.truetype(self.fonts_dir / 'OPPO Sans 4.0.ttf', 48)
-        rating_small_font.set_variation_by_name('Bold')
-        rating_small_x = 1033
-        b30_y = 319
-        n20_y = 1532
-        b30_text = f"{int(b30 * 100 + 1e-10) / 100:.2f}"
-        n20_text = f"{int(n20 * 100 + 1e-10) / 100:.2f}"
-
-        rating_small_mant_font = ImageFont.truetype(self.fonts_dir / 'OPPO Sans 4.0.ttf', 38)
-        rating_small_mant_font.set_variation_by_name('Bold')
-        rating_small_mant_x = rating_small_x + 5
-        b30_mant_y = b30_y
-        n20_mant_y = n20_y
-        b30_mant_text = f"{int(b30 * 10000 + 1e-10) % 100:02d}"
-        n20_mant_text = f"{int(n20 * 10000 + 1e-10) % 100:02d}"
-
-        # 给Rating加模糊
-        canvas = self.draw_blurred_text(
-            canvas,
-            position=(rating_x, rating_y),
-            text=rating_text,
-            font=rating_font,
-            fill=(255, 255, 255, 255),
-            blur_radius=3,
-            blur_color=(0, 0, 0, 140),
-            blur_offset=(2, 2),
-            anchor='rb'
-        )
-        canvas = self.draw_blurred_text(
-            canvas,
-            position=(rating_mant_x, rating_mant_y),
-            text=rating_mant_text,
-            font=rating_mant_font,
-            fill=(255, 255, 255, 255),
-            blur_radius=3,
-            blur_color=(0, 0, 0, 140),
-            blur_offset=(2, 2),
-            anchor='lb'
-        )
-        canvas = self.draw_blurred_text(
-            canvas,
-            position=(rating_small_x, b30_y),
-            text=b30_text,
-            font=rating_small_font,
-            fill=(255, 255, 255, 255),
-            blur_radius=3,
-            blur_color=(0, 0, 0, 140),
-            blur_offset=(2, 2),
-            anchor='rb'
-        )
-        canvas = self.draw_blurred_text(
-            canvas,
-            position=(rating_small_mant_x, b30_mant_y),
-            text=b30_mant_text,
-            font=rating_small_mant_font,
-            fill=(255, 255, 255, 255),
-            blur_radius=3,
-            blur_color=(0, 0, 0, 140),
-            blur_offset=(2, 2),
-            anchor='lb'
-        )
-        canvas = self.draw_blurred_text(
-            canvas,
-            position=(rating_small_x, n20_y),
-            text=n20_text,
-            font=rating_small_font,
-            fill=(255, 255, 255, 255),
-            blur_radius=3,
-            blur_color=(0, 0, 0, 140),
-            blur_offset=(2, 2),
-            anchor='rb'
-        )
-        canvas = self.draw_blurred_text(
-            canvas,
-            position=(rating_small_mant_x, n20_mant_y),
-            text=n20_mant_text,
-            font=rating_small_mant_font,
-            fill=(255, 255, 255, 255),
-            blur_radius=3,
-            blur_color=(0, 0, 0, 140),
-            blur_offset=(2, 2),
-            anchor='lb'
-        )
-        
-        # 文字信息
-        text_data = [
-            {
-                # 昵称
-                'text': unicodedata.normalize("NFKC", player_name), # 全角转半角
-                'position': (name_x, name_y),
-                'font': name_font,
-                'color': 'black',
-                'anchor': 'mm'
-            },
-            {
-                # Rating
-                'text': rating_text,
-                'position': (rating_x, rating_y),
-                'font': rating_font,
-                'color': 'white',
-                'anchor': 'rb'
-            },
-            {
-                # Rating尾数
-                'text': rating_mant_text,
-                'position': (rating_mant_x, rating_mant_y),
-                'font': rating_mant_font,
-                'color': 'white',
-                'anchor': 'lb'
-            },
-            {
-                # B30
-                'text': b30_text,
-                'position': (rating_small_x, b30_y),
-                'font': rating_small_font,
-                'color': 'white',
-                'anchor': 'rb'
-            },
-            {
-                # B30尾数
-                'text': b30_mant_text,
-                'position': (rating_small_mant_x, b30_mant_y),
-                'font': rating_small_mant_font,
-                'color': 'white',
-                'anchor': 'lb'
-            },
-            {
-                # N20
-                'text': n20_text,
-                'position': (rating_small_x, n20_y),
-                'font': rating_small_font,
-                'color': 'white',
-                'anchor': 'rb'
-            },
-            {
-                # N20尾数
-                'text': n20_mant_text,
-                'position': (rating_small_mant_x, n20_mant_y),
-                'font': rating_small_mant_font,
-                'color': 'white',
-                'anchor': 'lb'
-            },
-        ]
-        
         # 创建绘图对象（使用RGBA模式支持透明度）
         draw = ImageDraw.Draw(canvas, 'RGBA')
         

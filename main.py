@@ -277,7 +277,10 @@ class ChunithmBot(Star):
         player = await self.res_mgr.get_player(friend_code)
         if data is None or player is None:
             return "你的账号数据异常！", None
-        image_path = await self.img_gen.create_b30_image(data, player_name=player.get("name", "CHUNITHM"))
+        image_path = await self.img_gen.create_b30_image(
+            data, player_name=player.get("name", "CHUNITHM"),
+            rating_possession=player.get("rating_possession", "normal"),
+        )
         return None, image_path
 
     @filter.command("help")
