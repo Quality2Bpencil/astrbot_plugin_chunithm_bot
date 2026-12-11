@@ -1308,6 +1308,77 @@ class ResourceManager:
         # units are ten-thousandths; 50 units are exactly .005 OP.
         return math.floor(units / 50) / 200
     
+    async def get_combo30(self, qq_number, combo, total_time=10):
+        """读取全部成绩，按达成等级筛选、按定数取前 30 张谱面。"""
+        ranks = {'fullcombo': 1, 'alljustice': 2, 'alljusticecritical': 3}
+        required = ranks[combo]
+        token = await self.get_access_token(qq_number)
+        if self._is_query_error(token):
+            return token
+        if token is None:
+            return self._query_error('auth_required', '请私聊 Bot 发送 /bind 并完成授权。')
+        data = await self.get_from_developer_api(
+            url='https://maimai.lxns.net/api/v0/user/chunithm/player/scores',
+            total_time=total_time,
+            headers={'Authorization': token.get('token_type', '') + ' ' + token.get('access_token', '')},
+            return_error=True,
+        )
+        if self._is_query_error(data):
+            return data
+        if not isinstance(data, list):
+            return self._query_error('api_error', '暂时无法获取全部成绩，请稍后重试。')
+        charts = {}
+        for score in data:
+            if not isinstance(score, dict) or ranks.get(score.get('full_combo'), 0) < required:
+                continue
+            song_id = score.get('id')
+            song = self.song_map.get(song_id)
+            if song is None or song.get('disabled') is True or song_id >= 8000:
+                continue
+            index = score.get('level_index')
+            if not isinstance(index, int) or not 0 <= index < len(song['difficulties']):
+                continue
+            const = song['difficulties'][index].get('level_value')
+            rating = score.get('rating')
+            if not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+                       for v in (const, rating)):
+                continue
+            item = dict(score, song_name=song['title'], level_value=const)
+            key = (song_id, index)
+            if key not in charts or (rating, score.get('score', 0)) > (charts[key]['rating'], charts[key].get('score', 0)):
+                charts[key] = item
+        selected = sorted(charts.values(), key=lambda item: (
+            -item['level_value'], -item['rating'], -item.get('score', 0), item['id'], item['level_index']
+        ))[:30]
+        return {'bests': selected}
+
+    def select_best30(self, data):
+        """合并 bests 接口各版本成绩，按谱面去重后取 Rating Top 30。"""
+        charts = {}
+        for key in ('bests', 'new_bests', 'selections'):
+            for score in data.get(key, []) or []:
+                song = self.song_map.get(score.get('id'))
+                if song is None or song.get('disabled') is True or score['id'] >= 8000:
+                    continue
+                chart = (score['id'], score.get('level_index', 0))
+                if chart not in charts or score.get('rating', 0) > charts[chart].get('rating', 0):
+                    charts[chart] = score
+        return {'bests': sorted(charts.values(), key=lambda score: score.get('rating', 0), reverse=True)[:30]}
+
+    async def get_max30(self):
+        charts = []
+        for song in self.songs:
+            if song.get('disabled') is True or song.get('id', 9999) >= 8000:
+                continue
+            for difficulty in song['difficulties']:
+                const = difficulty['level_value']
+                charts.append(dict(
+                    id=song['id'], song_name=song['title'],
+                    level_index=difficulty['difficulty'], level_value=const,
+                    score=1010000, rating=const + 2.15, full_combo='alljusticecritical',
+                ))
+        return {'bests': sorted(charts, key=lambda score: score['level_value'], reverse=True)[:30]}
+
     async def get_max_best(self):
         b30_list = []
         n20_list = []

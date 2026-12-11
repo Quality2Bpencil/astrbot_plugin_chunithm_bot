@@ -267,7 +267,7 @@ class ChunithmBot(Star):
 
         yield event.plain_result(reply)
 
-    async def _get_best_result(self, event: AstrMessageEvent):
+    async def _get_best_result(self, event: AstrMessageEvent, best30_only=False):
         """查询best成绩的核心逻辑，返回 (error_msg, image_path)"""
         qq_number = str(event.get_sender_id())
         friend_code = await self.res_mgr.get_friend_code(qq_number)
@@ -279,12 +279,15 @@ class ChunithmBot(Star):
             return error, None
         if data is None:
             return "暂时无法获取 B30 成绩，请稍后重试。", None
+        if best30_only:
+            data = self.res_mgr.select_best30(data)
         player = await self.res_mgr.get_player(friend_code)
         if player is None:
             return "你的账号数据异常！", None
         image_path = await self.img_gen.create_b30_image(
             data, player_name=player.get("name", "CHUNITHM"),
             rating_possession=player.get("rating_possession", "normal"),
+            best30_only=best30_only,
         )
         return None, image_path
 
@@ -310,10 +313,46 @@ class ChunithmBot(Star):
         yield event.chain_result(components)
         self.res_mgr.cleanup_old_files()
 
+    async def _combo30_result(self, event, combo, title):
+        qq_number = str(event.get_sender_id())
+        data = await self.res_mgr.get_combo30(qq_number, combo)
+        error = self._get_query_error_message(data)
+        if error:
+            return event.plain_result(error)
+        if not data or not data.get('bests'):
+            return event.plain_result(f'没有符合 {title} 条件的成绩。')
+        friend_code = await self.res_mgr.get_friend_code(qq_number)
+        if friend_code is None:
+            return event.plain_result('无法获取好友码，请确认落雪账号绑定。')
+        player = await self.res_mgr.get_player(friend_code)
+        if player is None:
+            return event.plain_result('暂时无法获取玩家信息，请稍后重试。')
+        image_path = await self.img_gen.create_b30_image(
+            data, player_name=player.get('name', 'CHUNITHM'),
+            rating_possession=player.get('rating_possession', 'normal'),
+            best30_only=True, best30_title=title,
+        )
+        return self._quoted_image_result(event, image_path)
+
+    @filter.command('ajc30')
+    async def cmd_ajc30(self, event: AstrMessageEvent):
+        yield await self._combo30_result(event, 'alljusticecritical', 'AJC 30')
+        self.res_mgr.cleanup_old_files()
+
+    @filter.command('aj30')
+    async def cmd_aj30(self, event: AstrMessageEvent):
+        yield await self._combo30_result(event, 'alljustice', 'AJ 30')
+        self.res_mgr.cleanup_old_files()
+
+    @filter.command('fc30')
+    async def cmd_fc30(self, event: AstrMessageEvent):
+        yield await self._combo30_result(event, 'fullcombo', 'FC 30')
+        self.res_mgr.cleanup_old_files()
+
     @filter.command("b30")
     async def cmd_b30(self, event: AstrMessageEvent):
         """查询b30。用法：/b30"""
-        error, image_path = await self._get_best_result(event)
+        error, image_path = await self._get_best_result(event, best30_only=True)
         if error:
             yield event.plain_result(error)
         else:
@@ -332,10 +371,10 @@ class ChunithmBot(Star):
             # 清理临时文件
             self.res_mgr.cleanup_old_files()
 
-    async def _get_max_best(self, event: AstrMessageEvent):
+    async def _get_max_best(self, event: AstrMessageEvent, best30_only=False):
         """查询理论b30"""
-        data = await self.res_mgr.get_max_best()
-        image_path = await self.img_gen.create_b30_image(data, player_name="Max Rating")
+        data = await self.res_mgr.get_max30() if best30_only else await self.res_mgr.get_max_best()
+        image_path = await self.img_gen.create_b30_image(data, player_name="Max Rating", best30_only=best30_only)
         if image_path is None:
             return "查询理论Rating失败！", None
         else:
@@ -344,7 +383,7 @@ class ChunithmBot(Star):
     @filter.command("max30")
     async def cmd_max30(self, event: AstrMessageEvent):
         """查询理论b30。用法：/max30"""
-        error, image_path = await self._get_max_best(event)
+        error, image_path = await self._get_max_best(event, best30_only=True)
         if error:
             yield event.plain_result(error)
         else:
