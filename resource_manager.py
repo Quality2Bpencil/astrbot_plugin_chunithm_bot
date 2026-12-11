@@ -12,6 +12,8 @@ from enum import Enum
 import time
 import sqlite3
 from threading import Lock
+from contextlib import asynccontextmanager
+from .lxns_client import LxnsClient
 
 class ResourceManager:
     """资源管理器：负责歌曲数据的加载"""
@@ -23,6 +25,8 @@ class ResourceManager:
             plugin_name: 插件名，用于创建插件专属目录
             data_root: AstrBot 数据根目录
         """
+        self._http = LxnsClient(logger)
+        self._token_refresh_locks = {}
         self.plugin_dir = data_root / "plugin_data" / plugin_name
         self.plugin_dir.mkdir(parents=True, exist_ok=True)
         self.help_image = self.plugin_dir / "help_image.png"
@@ -316,6 +320,11 @@ class ResourceManager:
             logger.error(f"保存好友码失败 ({qq_number}): {e}")
 
     async def handle_oauth(self, qq_number, code):
+        qq_number = self._normalize_qq(qq_number)
+        async with self._user_token_lock(qq_number):
+            return await self._handle_oauth_locked(qq_number, code)
+
+    async def _handle_oauth_locked(self, qq_number, code):
         """
         处理 OAuth 授权回调
         
@@ -347,7 +356,6 @@ class ResourceManager:
             
             # 5. 记录成功日志
             logger.info(f"✅ 用户 {qq_number} 授权成功！")
-            logger.info(f"   access_token: {token_data['access_token'][:20]}...")
             logger.info(f"   token_db_path: {self.db_file}")
             return True
             
@@ -367,50 +375,58 @@ class ResourceManager:
             logger.error(f"未知错误: {str(e)}")
             return False
 
+    async def close(self):
+        await self._http.close()
+
+    @staticmethod
+    def _valid_token_response(data):
+        return (
+            isinstance(data, dict)
+            and isinstance(data.get('access_token'), str) and bool(data['access_token'])
+            and isinstance(data.get('refresh_token'), str) and bool(data['refresh_token'])
+            and str(data.get('token_type', '')).lower() == 'bearer'
+            and type(data.get('expires_in')) is int and data['expires_in'] > 0
+        )
+
+    async def _request_token(self, data, *, isolated=False):
+        # OAuth 成功和错误响应都在顶层；POST 不自动重试，避免重用已轮换的令牌。
+        status, result = await self._http.request_json(
+            'POST', 'https://maimai.lxns.net/api/v0/oauth/token',
+            data=data, total_time=30, isolated=isolated,
+        )
+        if status != 200:
+            error = result.get('error', 'oauth_error') if isinstance(result, dict) else 'oauth_error'
+            raise aiohttp.ClientResponseError(None, (), status=status, message=str(error))
+        if not self._valid_token_response(result):
+            raise ValueError('落雪 OAuth 令牌响应格式异常')
+        return dict(result, token_type='Bearer')
+
     async def _exchange_code(self, code: str):
-        """
-        异步用授权码换取token
-        
-        Args:
-            code: 授权码
-            
-        Returns:
-            token数据字典
-        """
-        # 设置超时
-        timeout = aiohttp.ClientTimeout(total=30)
-        url = "https://maimai.lxns.net/api/v0/oauth/token"
-        
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.post(
-                url=url,
-                data={
-                    "grant_type": "authorization_code",
-                    "code": code,
-                    "client_id": self.oauth_app.get('client_id'),
-                    "client_secret": self.oauth_app.get('client_secret'),
-                    "redirect_uri": self.oauth_app.get('redirect_uri')
-                }
-            ) as response:
-                # 检查响应状态
-                if response.status != 200:
-                    error_text = await response.text()
-                    raise aiohttp.ClientResponseError(
-                        response.request_info,
-                        response.history,
-                        status=response.status,
-                        message=error_text
-                    )
-                
-                # 解析JSON
-                result = await response.json()
-                
-                # 处理嵌套的data字段
-                if 'data' in result:
-                    return result['data']
-                return result
+        return await self._request_token({
+            'grant_type': 'authorization_code',
+            'code': code,
+            'client_id': self.oauth_app.get('client_id'),
+            'client_secret': self.oauth_app.get('client_secret'),
+            'redirect_uri': self.oauth_app.get('redirect_uri'),
+        }, isolated=True)
+
+    @asynccontextmanager
+    async def _user_token_lock(self, qq_number):
+        # 回调和查询运行在不同线程/事件循环；异步等待线程锁，取消时不遗留锁。
+        lock = self._token_refresh_locks.setdefault(qq_number, Lock())
+        while not lock.acquire(blocking=False):
+            await asyncio.sleep(0.05)
+        try:
+            yield
+        finally:
+            lock.release()
 
     async def get_access_token(self, qq_number: str):
+        qq_number = self._normalize_qq(qq_number)
+        async with self._user_token_lock(qq_number):
+            return await self._get_access_token_locked(qq_number)
+
+    async def _get_access_token_locked(self, qq_number: str):
         qq_number = self._normalize_qq(qq_number)
         logger.info(f"获取用户 {qq_number} 的access token")
         
@@ -424,7 +440,14 @@ class ResourceManager:
             )
 
         try:
-            # 1. 刷新token
+            expires_at = float(token_data.get('expires_at', 0))
+        except (TypeError, ValueError):
+            expires_at = 0
+        if token_data.get('access_token') and math.isfinite(expires_at) and expires_at > time.time() + 60:
+            return token_data
+
+        try:
+            # 1. 刷新token；等待锁的查询会重新读取数据库中的新令牌。
             refresh_token = token_data.get('refresh_token')
             if not refresh_token:
                 return self._query_error(
@@ -434,7 +457,7 @@ class ResourceManager:
             new_token_data = await self._refresh_access_token(refresh_token)
             
             # 2. 验证token数据
-            if not new_token_data or 'access_token' not in new_token_data:
+            if not self._valid_token_response(new_token_data):
                 return self._query_error(
                     "auth_refresh_failed",
                     "暂时无法刷新落雪授权，请稍后重试；如果持续失败，请重新发送 /bind 授权。"
@@ -446,7 +469,8 @@ class ResourceManager:
             new_token_data['updated_at'] = current_time
             
             # 4. 保存到数据库
-            self.save_token(qq_number, new_token_data)
+            if not self.save_token(qq_number, new_token_data):
+                return self._query_error("auth_save_failed", "落雪授权保存失败，请联系管理员检查数据库。")
             
             # 5. 记录成功日志
             logger.info(f"✅ 用户 {qq_number} 刷新token成功！")
@@ -462,7 +486,7 @@ class ResourceManager:
         except aiohttp.ClientResponseError as e:
             error_detail = str(e.message or e).lower()
             if "invalid_grant" in error_detail:
-                logger.warning(f"用户 {qq_number} 的 refresh token 已失效: {e.message}")
+                logger.warning(f"用户 {qq_number} 的 refresh token 已失效")
                 return self._query_error(
                     "auth_expired",
                     "你的落雪授权已失效或已超过有效期，请私聊 Bot 重新发送 /bind，并点击新的授权链接完成授权。"
@@ -477,43 +501,14 @@ class ResourceManager:
             return self._query_error("auth_refresh_failed", "落雪授权刷新失败，请稍后重试。")
         
     async def _refresh_access_token(self, refresh_token: str):
-        """
-        刷新访问令牌
-        """
-        # 设置超时
-        timeout = aiohttp.ClientTimeout(total=30)
-        url = "https://maimai.lxns.net/api/v0/oauth/token"
-
         logger.info("获取刷新令牌……")
-        
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.post(
-                url=url,
-                data={
-                    "grant_type": "refresh_token",
-                    "client_id": self.oauth_app.get('client_id'),
-                    "client_secret": self.oauth_app.get('client_secret'),
-                    "refresh_token": refresh_token
-                }
-            ) as response:
-                # 检查响应状态
-                if response.status != 200:
-                    error_text = await response.text()
-                    raise aiohttp.ClientResponseError(
-                        response.request_info,
-                        response.history,
-                        status=response.status,
-                        message=error_text
-                    )
-                
-                # 解析JSON
-                result = await response.json()
-                
-                # 处理嵌套的data字段
-                if 'data' in result:
-                    return result['data']
-                return result
-    
+        return await self._request_token({
+            'grant_type': 'refresh_token',
+            'client_id': self.oauth_app.get('client_id'),
+            'client_secret': self.oauth_app.get('client_secret'),
+            'refresh_token': refresh_token,
+        })
+
     async def load_data(self, force_refresh: bool = False) -> list:
         """
         加载歌曲数据（优先本地，可选强制刷新）
@@ -547,55 +542,41 @@ class ResourceManager:
         return self.songs
     
     async def fetch_from_api(self):
-        """从API获取歌曲和别名数据"""
+        """公共资源成功响应不带 success/data 包装。"""
         logger.info("正在从API加载曲目数据...")
-        
-        url_songs = "https://maimai.lxns.net/api/v0/chunithm/song/list"
-        url_alias = "https://maimai.lxns.net/api/v0/chunithm/alias/list"
-
-        self.song_map = {}
-        
         try:
-            async with aiohttp.ClientSession() as session:
-                versions = []
-                # 获取歌曲列表
-                async with session.get(url_songs, params={"notes": "true"}) as resp:
-                    if resp.status != 200:
-                        raise Exception(f"歌曲API返回错误: {resp.status}")
-                    data = await resp.json()
-                    songs = data.get("songs", [])
-                    for song in songs:
-                        self.song_map[song.get('id', 0)] = song
-                    # 获取版本
-                    versions = data.get("versions")
-                    for version in versions:
-                        self.version_map[version.get('version', 0)] = version.get('title', '未知')
-                
-                # 获取别名
-                async with session.get(url_alias) as resp_alias:
-                    if resp_alias.status == 200:
-                        alias_data = await resp_alias.json()
-                        alias_map = {item['song_id']: item['aliases'] 
-                                   for item in alias_data.get('aliases', [])}
-                        
-                        for song in songs:
-                            song['aliases'] = alias_map.get(song['id'], [])
-                        logger.info(f"获取到 {len(alias_map)} 首歌曲的别名")
-                    else:
-                        for song in songs:
-                            song['aliases'] = []
-                        logger.warning(f"别名API返回错误: {resp_alias.status}")
-                
-                # 保存到本地
-                self.songs = songs
-                with open(self.songs_file, 'w', encoding='utf-8') as f:
-                    json.dump({"songs": self.songs, "versions": versions}, f, ensure_ascii=False, indent=2)
-                
-                logger.info(f"从API加载了 {len(self.songs)} 首歌曲")
-                
-        except Exception as e:
-            logger.error(f"加载数据失败: {e}")
-            self.songs = []
+            status, data = await self._http.request_json(
+                'GET', 'https://maimai.lxns.net/api/v0/chunithm/song/list',
+                params={'notes': 'true'}, total_time=30,
+            )
+            if status != 200 or not isinstance(data, dict) or not isinstance(data.get('songs'), list):
+                raise ValueError(f'歌曲API返回错误: HTTP {status}')
+            songs = data['songs']
+            versions = data.get('versions', [])
+            alias_map = {}
+            try:
+                status, aliases = await self._http.request_json(
+                    'GET', 'https://maimai.lxns.net/api/v0/chunithm/alias/list', total_time=30,
+                )
+                if status != 200 or not isinstance(aliases, dict) or not isinstance(aliases.get('aliases'), list):
+                    raise ValueError(f'别名API返回错误: HTTP {status}')
+                alias_map = {item['song_id']: item['aliases'] for item in aliases['aliases']}
+                logger.info(f'获取到 {len(alias_map)} 首歌曲的别名')
+            except (aiohttp.ClientError, OSError, ValueError, KeyError, TypeError) as exc:
+                logger.warning(f'别名加载失败，仍保留曲目数据: {type(exc).__name__}')
+            for song in songs:
+                song['aliases'] = alias_map.get(song['id'], [])
+            with open(self.songs_file, 'w', encoding='utf-8') as f:
+                json.dump({'songs': songs, 'versions': versions}, f, ensure_ascii=False, indent=2)
+            self.songs = songs
+            self.song_map = {song['id']: song for song in songs}
+            self.version_map = {0: 'UNKNOWN', **{
+                version['version']: version.get('title', '未知') for version in versions
+            }}
+            logger.info(f'从API加载了 {len(songs)} 首歌曲')
+        except Exception as exc:
+            # 暂时的网络失败不清空已有曲库。
+            logger.error(f'加载曲目数据失败，保留已有数据: {type(exc).__name__}')
 
     def cleanup_old_files(self, max_age_hours=1):
         """
@@ -651,67 +632,48 @@ class ResourceManager:
             logger.error(f"曲绘下载异常 {song_id}: {e}")
             return None
         
-    async def get_from_developer_api(self, url, total_time=10, headers={}, return_error=False):
-        if headers == {}:
-            headers = {
-                "Authorization": self.developer_api_key
-            }
+    async def get_from_developer_api(self, url, total_time=10, headers=None, return_error=False):
+        if not headers:
+            headers = {'Authorization': self.developer_api_key}
 
-        # 创建超时配置（默认为10秒）
-        timeout = aiohttp.ClientTimeout(total=total_time)
-        
+        def fail(code, message):
+            return self._query_error(code, message) if return_error else None
+
         try:
-            # 使用aiohttp发起异步请求
-            async with aiohttp.ClientSession(timeout=timeout) as session:
-                async with session.get(url, headers=headers) as response:
-                    # 获取响应状态码和文本
-                    status = response.status
-                    text = await response.text()
-                    
-                    logger.debug(f"HTTP状态码: {status}")
-                    
-                    # 处理HTTP错误
-                    if status == 401:
-                        logger.error("API密钥无效或未授权，请检查你的developer_api_key")
-                        if return_error and headers.get("Authorization", "").startswith("Bearer "):
-                            return self._query_error(
-                                "auth_expired",
-                                "你的落雪授权已失效，请私聊 Bot 重新发送 /bind，并点击新的授权链接完成授权。"
-                            )
-                        return self._query_error("api_unauthorized", "查询接口未授权，请联系管理员检查 API 配置。") if return_error else None
-                    elif status == 404:
-                        logger.info(f"未查询到该用户！")
-                        return self._query_error("account_not_found", "没有查询到对应的账号数据，请确认账号绑定和同步状态。") if return_error else None
-                    elif status != 200:
-                        logger.error(f"HTTP错误 {status}: {text[:200]}")  # 只记录前200字符
-                        return self._query_error("api_error", f"落雪接口返回异常（HTTP {status}），请稍后重试。") if return_error else None
-                    
-                    # 尝试解析JSON
-                    try:
-                        data = await response.json()
-                        # 检查请求是否成功
-                        if data.get("success"):
-                            return data['data']
-                        else:
-                            error_msg = data.get("message", "未知错误")
-                            logger.error(f"API返回错误: {error_msg}")
-                            return self._query_error("api_error", f"落雪接口返回错误：{error_msg}") if return_error else None
-                    except Exception as e:
-                        logger.error(f"JSON解析失败: {e}, 响应内容: {text[:200]}")
-                        return self._query_error("api_response_invalid", "落雪接口返回了无法解析的数据，请稍后重试。") if return_error else None
-                        
-            logger.error(f"请求超时 ({total_time}秒): {url}")
-            return None
-        except aiohttp.ClientConnectorError as e:
-            logger.error(f"网络连接失败: {e}")
-            return self._query_error("api_unavailable", "暂时无法连接落雪服务，请稍后重试。") if return_error else None
-        except aiohttp.ClientError as e:
-            logger.error(f"HTTP客户端错误: {e}")
-            return self._query_error("api_unavailable", "访问落雪服务失败，请稍后重试。") if return_error else None
-        except Exception as e:
-            logger.exception(f"发生未预期的错误: {e}")
-            return self._query_error("api_error", "查询落雪数据时发生异常，请稍后重试。") if return_error else None
-        
+            status, data = await self._http.request_json(
+                'GET', url, total_time=total_time, headers=headers,
+            )
+            if status == 401:
+                if headers.get('Authorization', '').lower().startswith('bearer '):
+                    return fail('auth_expired', '你的落雪授权已失效，请私聊 Bot 重新发送 /bind，并点击新的授权链接完成授权。')
+                return fail('api_unauthorized', '查询接口未授权，请联系管理员检查 API 配置。')
+            if status == 403:
+                return fail('api_forbidden', '落雪接口拒绝访问，请检查账号的第三方访问设置及应用授权权限。')
+            if status == 404:
+                return fail('account_not_found', '没有查询到对应的账号数据，请确认账号绑定和同步状态。')
+            if status == 429:
+                return fail('api_rate_limited', '落雪接口请求过于频繁，请稍后重试。')
+            if status != 200:
+                return fail('api_error', f'落雪接口返回异常（HTTP {status}），请稍后重试。')
+            if not isinstance(data, dict):
+                return fail('api_response_invalid', '落雪接口返回了无法解析的数据，请稍后重试。')
+            if data.get('success') is True and 'data' in data:
+                return data['data']
+            error = data.get('message') or '响应缺少有效的 success/data 字段'
+            logger.warning(f'落雪 API 返回失败: {url}, {error}')
+            return fail('api_error', f'落雪接口返回错误：{error}')
+        except asyncio.TimeoutError:
+            return fail('api_timeout', '访问落雪接口超时，请稍后重试。')
+        except (aiohttp.ClientError, OSError) as exc:
+            logger.warning(f'落雪网络请求失败: {url}, {type(exc).__name__}')
+            return fail('api_unavailable', '暂时无法连接落雪服务，请稍后重试。')
+        except (ValueError, UnicodeError):
+            logger.warning(f'落雪响应格式异常: {url}')
+            return fail('api_response_invalid', '落雪接口返回了无法解析的数据，请稍后重试。')
+        except Exception:
+            logger.exception(f'落雪查询发生未预期错误: {url}')
+            return fail('api_error', '查询落雪数据时发生异常，请稍后重试。')
+
     async def get_friend_code(self, qq_number, total_time=10):
         qq_number = str(qq_number)
         # 从数据库查询好友码
@@ -764,11 +726,11 @@ class ResourceManager:
             return friend_code
 
         
-    async def get_player(self, friend_code, total_time=10):
+    async def get_player(self, friend_code, total_time=10, return_error=False):
         url = f"https://maimai.lxns.net/api/v0/chunithm/player/{friend_code}"
-        data = await self.get_from_developer_api(url=url, total_time=total_time)
+        data = await self.get_from_developer_api(url=url, total_time=total_time, return_error=return_error)
 
-        if data == None:
+        if data is None or self._is_query_error(data):
             logger.error("查询玩家信息失败！")
         else:
             logger.info("查询玩家信息成功！")

@@ -31,7 +31,7 @@ class ChunithmBot(Star):
             host="127.0.0.1",
             port=5001,
         )
-        asyncio.create_task(self.initialize())
+        self._initialize_task = asyncio.create_task(self.initialize())
     
     async def initialize(self):
         """初始化加载数据"""
@@ -43,6 +43,13 @@ class ChunithmBot(Star):
 
         self.web_server.start()
         logger.info(f"启动OAuth网页成功")
+
+    async def terminate(self):
+        if not self._initialize_task.done():
+            self._initialize_task.cancel()
+        await asyncio.gather(self._initialize_task, return_exceptions=True)
+        await self.res_mgr.close()
+        self.web_server.stop()
 
     @staticmethod
     def _get_query_error_message(result):
@@ -315,16 +322,19 @@ class ChunithmBot(Star):
 
     async def _combo30_result(self, event, combo, title):
         qq_number = str(event.get_sender_id())
+        friend_code = await self.res_mgr.get_friend_code(qq_number)
+        if friend_code is None:
+            return event.plain_result('无法获取好友码，请确认落雪账号绑定。')
         data = await self.res_mgr.get_combo30(qq_number, combo)
         error = self._get_query_error_message(data)
         if error:
             return event.plain_result(error)
         if not data or not data.get('bests'):
             return event.plain_result(f'没有符合 {title} 条件的成绩。')
-        friend_code = await self.res_mgr.get_friend_code(qq_number)
-        if friend_code is None:
-            return event.plain_result('无法获取好友码，请确认落雪账号绑定。')
-        player = await self.res_mgr.get_player(friend_code)
+        player = await self.res_mgr.get_player(friend_code, return_error=True)
+        error = self._get_query_error_message(player)
+        if error:
+            return event.plain_result(error)
         if player is None:
             return event.plain_result('暂时无法获取玩家信息，请稍后重试。')
         image_path = await self.img_gen.create_b30_image(
