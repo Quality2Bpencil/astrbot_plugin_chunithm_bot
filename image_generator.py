@@ -836,6 +836,16 @@ class ImageGenerator:
         ImageDraw.Draw(mask).polygon([(x - left, y - top) for x, y in points], fill=255)
         canvas.paste(gradient, (left, top), mask)
 
+    def _draw_rating_shadow(self, canvas, position, text, font, anchor, light_background=False):
+        """标题与大小数字在所有底色上共用同一套轻阴影。"""
+        return self.draw_blurred_text(
+            canvas, position, text, font, fill=(255, 255, 255, 255),
+            blur_radius=3,
+            blur_color=(0, 0, 0, 100),
+            stroke_width=0,
+            blur_offset=(1, 1), anchor=anchor,
+        )
+
     def _rating_bar_layout(self, title, value, label_x):
         """统一字号，并按可见文字宽度计算数字中心、分隔线和右边界。"""
         fonts = []
@@ -920,14 +930,14 @@ class ImageGenerator:
         rating_label_font = ImageFont.truetype(self.fonts_dir / 'OPPO Sans 4.0.ttf', 46)
         rating_label_font.set_variation_by_name('Bold')
 
-        def label(position, text, font, anchor='lm'):
-            shadow = Image.new('RGBA', canvas.size)
-            ImageDraw.Draw(shadow).text((position[0] + 1, position[1] + 1), text, font=font,
-                      fill=(0, 0, 0, 65), anchor=anchor)
-            canvas.alpha_composite(shadow)
+        def label(position, text, font, anchor='lm', strong_shadow=False):
+            nonlocal canvas, draw
+            canvas = self._draw_rating_shadow(canvas, position, text, font, anchor, strong_shadow)
+            draw = ImageDraw.Draw(canvas)
             draw.text(position, text, font=font, fill='white', anchor=anchor)
 
-        label((630, 178 if best30_only else 174), top_title, rating_label_font)
+        label((630, 178 if best30_only else 174), top_title, rating_label_font,
+              strong_shadow=rating_color in ('platina', 'rainbow_light'))
         for top, title, left_color, right_color in [
             (270, 'Best 30', green, purple),
             (1483, 'New 20', purple, green),
@@ -1017,11 +1027,11 @@ class ImageGenerator:
                    + rating_parts(n20, 993, 1532, 48, 38))
         if best30_only:
             numbers = numbers[:2]
-        for item in numbers:
-            canvas = self.draw_blurred_text(
-                canvas, item['position'], item['text'], item['font'],
-                fill='white', blur_radius=3, blur_color=(0, 0, 0, 100),
-                blur_offset=(1, 1), anchor=item['anchor'],
+        light_rating = 1525 <= int(b50 * 100 + 1e-10) < 1700
+        for number_index, item in enumerate(numbers):
+            strong_shadow = light_rating and number_index < 2
+            canvas = self._draw_rating_shadow(
+                canvas, item['position'], item['text'], item['font'], item['anchor'], strong_shadow,
             )
         text_data.extend(numbers)
 
@@ -1181,21 +1191,14 @@ class ImageGenerator:
             if song.get('full_combo') != None:
                 # 添加右下角的等腰梯形缎带
 
-                # 一些补正
-                extra_dx, extra_dy = 0, 0
-                if index % 5 == 1:
-                    extra_dx = -1
-                if index % 5 == 4:
-                    extra_dx = 1
-                if index // 5 == 5:
-                    extra_dy = -1
-                if index //5 == 6:
-                    extra_dy = -1
-
-                p1 = (p1_x0 + (index % 5) * delta_x + extra_dx, p1_y0 + (index // 5) * delta_y + extra_dy + new_dy)
-                p2 = (p2_x0 + (index % 5) * delta_x + extra_dx, p2_y0 + (index // 5) * delta_y + extra_dy + new_dy)
-                p3 = (p3_x0 + (index % 5) * delta_x + extra_dx, p3_y0 + (index // 5) * delta_y + extra_dy + new_dy)
-                p4 = (p4_x0 + (index % 5) * delta_x + extra_dx, p4_y0 + (index // 5) * delta_y + extra_dy + new_dy)
+                # 卡片与彩带共用精确边界，不再补偿旧位图模板的像素偏差。
+                card_x = 25 + (index % 5) * delta_x
+                card_y = 377 + (index // 5) * delta_y + new_dy
+                right, bottom = card_x + 335, card_y + 137
+                p1 = (right, bottom - leg_len2)
+                p2 = (right, bottom - leg_len1)
+                p3 = (right - leg_len1, bottom)
+                p4 = (right - leg_len2, bottom)
 
                 color = (255, 255, 255, 255) # 默认为白色
                 if song['full_combo'] == 'fullcombo':
