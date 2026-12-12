@@ -1,6 +1,7 @@
 import os
 import random
 import string
+import re
 from collections import OrderedDict
 from functools import lru_cache
 from datetime import date
@@ -14,6 +15,16 @@ import unicodedata
 from .resource_manager import ResourceManager
 
 class ImageGenerator:
+    SONG_GENRE_NAMES = {
+        'POPS & ANIME': '流行 & 动漫',
+        'niconico': 'niconico',
+        '東方Project': '东方Project',
+        'VARIETY': '其他游戏',
+        'イロドリミドリ': '彩绿',
+        'ゲキマイ': '音击舞萌',
+        'ORIGINAL': '原创',
+    }
+
     RATING_PALETTES = {
         'normal': [(255, 255, 255), (255, 255, 255)],
         'green': [(30, 155, 90), (65, 205, 115)],
@@ -493,6 +504,45 @@ class ImageGenerator:
                 return candidate
         return ''
 
+    @staticmethod
+    def _rights_paragraphs(rights):
+        """按文本结构分段，不枚举版权方或署名标签，不猜测任意语义。"""
+        paragraphs = []
+        # 全角空格、制表符和连续空格视作显式分隔符。
+        for line in re.split(r'\r?\n|[\u3000\t]+| {2,}', rights.strip()):
+            # 仅在独立版权标记及单词版权方后识别“大写标签:内容”。
+            # 如 ©AUTOMUSS CHARACTER DESIGN:...，不拆 © Muv-Luv: The Answer。
+            line = re.sub(
+                r'((?:©|℗|\([CP]\))\s*[^\s:：]+)[ ]+'
+                r'(?=[A-Z][A-Z_-]*(?:[ ]+[A-Z][A-Z_-]*){0,3}[ ]*[:：])',
+                r'\1\n', line,
+            )
+            paragraphs.extend(part.strip() for part in line.splitlines() if part.strip())
+        return paragraphs
+
+    @staticmethod
+    def _wrap_rights(draw, paragraph, font, max_width):
+        """英文按单词折行，其余文字按字符；超长单词才拆分。"""
+        tokens = re.findall(r"[A-Za-z0-9]+(?:[’'._/-][A-Za-z0-9]+)*|[^A-Za-z0-9]", paragraph)
+        lines, line = [], ''
+        for token in tokens:
+            if line and draw.textlength(line + token, font=font) > max_width:
+                lines.append(line.rstrip())
+                line = ''
+            if not line and token.isspace():
+                continue
+            if draw.textlength(token, font=font) > max_width:
+                for char in token:
+                    if line and draw.textlength(line + char, font=font) > max_width:
+                        lines.append(line)
+                        line = ''
+                    line += char
+            else:
+                line += token
+        if line:
+            lines.append(line.rstrip())
+        return lines
+
     def _draw_title(self, draw, position, text, font, fill='black'):
         # 原 draw.text 默认以左侧 ascender 为锚点，换算为主字体基线后统一绘制。
         x, y = position
@@ -768,14 +818,36 @@ class ImageGenerator:
 
         # 使用曲目级首次配信日期，避免误用新增 ULTIMA 的配信日期。
         release_date = song_data.get('release_date')
-        try:
-            if not isinstance(release_date, str) or len(release_date) != 10:
-                raise ValueError('Missing or invalid release date')
-            release_date = date.fromisoformat(release_date).isoformat()
-        except ValueError:
-            release_date = '未知'
-        draw.text((1430, 1050), f'国服配信日期：{release_date}',
-                  font=oppo(32, 'Regular'), fill=(80, 80, 90), anchor='rt')
+        if release_date is None or (isinstance(release_date, str) and not release_date.strip()):
+            release_text = '国服未上线'
+        else:
+            try:
+                if not isinstance(release_date, str) or len(release_date) != 10:
+                    raise ValueError('Invalid release date')
+                release_date = date.fromisoformat(release_date).isoformat()
+            except ValueError:
+                release_date = '未知'
+            release_text = f'国服配信日期：{release_date}'
+        draw.text((1430, 1050), release_text,
+                  font=oppo(32, 'Medium'), fill=(55, 55, 65), anchor='rt')
+
+        rights = song_data.get('rights')
+        if isinstance(rights, str) and rights.strip():
+            # 右下角空白区，保留原换行；过长时缩小字号，避免进入谱师区域。
+            for size in range(24, 7, -1):
+                rights_font = ImageFont.truetype(self.fonts_dir / 'NotoSansJP-VF.ttf', size)
+                rights_font.set_variation_by_name('Medium')
+                lines = []
+                for paragraph in self._rights_paragraphs(rights):
+                    lines.extend(self._wrap_rights(draw, paragraph, rights_font, 635))
+                text = '\n'.join(lines)
+                bounds = draw.multiline_textbbox((0, 0), text, font=rights_font, spacing=5)
+                if bounds[3] - bounds[1] <= 130:
+                    break
+            draw.multiline_text(
+                (1430 - bounds[2], 1032 - bounds[3]), text,
+                font=rights_font, fill=(70, 70, 80), spacing=5, align='right',
+            )
 
         label_font = oppo(25, 'Regular')
         for x, label in [(410, 'ID'), (592, 'BPM'), (784, '分类'), (1007, '所属版本')]:
@@ -828,10 +900,12 @@ class ImageGenerator:
         artist = self.truncate_text_to_fit(draw, song_data.get('artist', '未知'), artist_font, 1050)
         self._draw_title(draw, (390, 237), title, title_font)
         draw.text((390, 339), artist, font=artist_font, fill='black')
+        genre = song_data.get('genre') or '未知'
+        genre = self.SONG_GENRE_NAMES.get(genre.strip(), genre)
         for x, value in [
             (410, song_data.get('id', '未知')),
             (592, song_data.get('bpm', '未知')),
-            (784, song_data.get('genre', '未知')),
+            (784, genre),
             (1007, self.res_mgr.version_map.get(song_data.get('version', 0), '未知')),
         ]:
             draw.text((x, 435), str(value), font=info_font, fill='black')

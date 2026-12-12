@@ -547,7 +547,8 @@ class ResourceManager:
         try:
             status, data = await self._http.request_json(
                 'GET', 'https://maimai.lxns.net/api/v0/chunithm/song/list',
-                params={'notes': 'true'}, total_time=30,
+                # 全量曲库包含历史删除曲及未上线曲，不能同时传 version。
+                params={'notes': 'true', 'all': 'true'}, total_time=30,
             )
             if status != 200 or not isinstance(data, dict) or not isinstance(data.get('songs'), list):
                 raise ValueError(f'歌曲API返回错误: HTTP {status}')
