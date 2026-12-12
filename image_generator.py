@@ -15,6 +15,16 @@ import unicodedata
 from .resource_manager import ResourceManager
 
 class ImageGenerator:
+    SONG_GENRE_NAMES = {
+        'POPS&ANIME': '流行 & 动漫',
+        'niconico': 'niconico',
+        '東方Project': '东方Project',
+        'VARIETY': '其他游戏',
+        'イロドリミドリ': '彩绿',
+        'ゲキマイ': '音击舞萌',
+        'ORIGINAL': '原创',
+    }
+
     RATING_PALETTES = {
         'normal': [(255, 255, 255), (255, 255, 255)],
         'green': [(30, 155, 90), (65, 205, 115)],
@@ -890,10 +900,12 @@ class ImageGenerator:
         artist = self.truncate_text_to_fit(draw, song_data.get('artist', '未知'), artist_font, 1050)
         self._draw_title(draw, (390, 237), title, title_font)
         draw.text((390, 339), artist, font=artist_font, fill='black')
+        genre = song_data.get('genre') or '未知'
+        genre = self.SONG_GENRE_NAMES.get(genre.strip(), genre)
         for x, value in [
             (410, song_data.get('id', '未知')),
             (592, song_data.get('bpm', '未知')),
-            (784, song_data.get('genre', '未知')),
+            (784, genre),
             (1007, self.res_mgr.version_map.get(song_data.get('version', 0), '未知')),
         ]:
             draw.text((x, 435), str(value), font=info_font, fill='black')
