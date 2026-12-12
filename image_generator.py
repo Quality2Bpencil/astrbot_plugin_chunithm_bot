@@ -2,6 +2,7 @@ import os
 import random
 import string
 from collections import OrderedDict
+from functools import lru_cache
 from datetime import date
 from PIL import Image, ImageColor, ImageDraw, ImageFilter, ImageFont, ImageOps
 from pathlib import Path
@@ -21,10 +22,11 @@ class ImageGenerator:
         'purple': [(130, 65, 205), (185, 110, 240)],
         'copper': [(153, 85, 49), (218, 158, 111), (162, 95, 57)],
         'silver': [(115, 130, 148), (206, 215, 225), (125, 141, 160)],
-        'gold': [(188, 135, 24), (248, 215, 99), (195, 146, 34)],
-        'platina': [(235, 199, 95), (255, 247, 196), (245, 215, 124)],
-        'rainbow_light': [(245, 160, 175), (250, 220, 145), (175, 225, 185), (155, 210, 240), (205, 175, 235)],
-        'rainbow': [(245, 85, 115), (250, 190, 45), (65, 200, 120), (65, 155, 235), (175, 95, 225)],
+        'gold': [(212, 175, 54), (239, 207, 65), (255, 246, 101)],
+        'platina': [(255, 213, 124), (255, 223, 165), (255, 249, 175)],
+        'blue': [(92, 186, 211), (109, 201, 229), (109, 213, 255)],
+        'rainbow_light': [(238, 194, 247), (250, 178, 228), (149, 132, 236), (119, 218, 211)],
+        'rainbow': [(166, 119, 234), (243, 124, 173), (245, 175, 117), (233, 222, 108), (83, 206, 209)],
     }
 
     def __init__(self, plugin_name: str, resource_manager, data_root: Path):
@@ -437,15 +439,67 @@ class ImageGenerator:
         # 极端情况：连一个字符都放不下
         return ellipsis
     
-    def trans_title(self, title):
-        """
-        把标题中字体里没有的符号换掉
-        """
-        trans_table = str.maketrans({
-            "〚": "【",
-            "〛": "】",
-        })
-        return title.translate(trans_table)
+    @staticmethod
+    @lru_cache(maxsize=4096)
+    def _title_has_glyph(font, char):
+        # Pillow 不自动字体回退；将字形与未分配码位的缺字框比较。
+        glyph = font.getmask(char)
+        missing = font.getmask(chr(0x10FFFF))
+        return (glyph.size, bytes(glyph)) != (missing.size, bytes(missing))
+
+    @staticmethod
+    @lru_cache(maxsize=16)
+    def _title_fallback_font(path, size):
+        font = ImageFont.truetype(path, size)
+        try:
+            font.set_variation_by_name('Bold')
+        except (ValueError, OSError):
+            pass  # 非可变字体直接使用其原字重。
+        return font
+
+    def _title_runs(self, text, font):
+        """保留正常字符的原字体，仅为缺字选择备用字体。"""
+        runs = []
+        for char in text:
+            selected = font
+            if not self._title_has_glyph(font, char):
+                for name in ('NotoSansJP-VF.ttf', 'SourceHanSans.ttc', 'LXGWWenKai-Medium.ttf'):
+                    path = self.fonts_dir / name
+                    if not path.is_file():
+                        continue
+                    fallback = self._title_fallback_font(str(path), font.size)
+                    if self._title_has_glyph(fallback, char):
+                        selected = fallback
+                        break
+            if runs and runs[-1][1] is selected:
+                runs[-1] = (runs[-1][0] + char, selected)
+            else:
+                runs.append((char, selected))
+        return runs
+
+    def _title_width(self, text, font):
+        x, right = 0.0, 0.0
+        for run, run_font in self._title_runs(text, font):
+            right = max(right, x + run_font.getbbox(run, anchor='ls')[2])
+            x += run_font.getlength(run)
+        return max(x, right)
+
+    def _truncate_title(self, text, font, max_width):
+        if self._title_width(text, font) <= max_width:
+            return text
+        for length in range(len(text) - 1, -1, -1):
+            candidate = text[:length] + '...'
+            if self._title_width(candidate, font) <= max_width:
+                return candidate
+        return ''
+
+    def _draw_title(self, draw, position, text, font, fill='black'):
+        # 原 draw.text 默认以左侧 ascender 为锚点，换算为主字体基线后统一绘制。
+        x, y = position
+        baseline = y + font.getmetrics()[0]
+        for run, run_font in self._title_runs(text, font):
+            draw.text((x, baseline), run, font=run_font, fill=fill, anchor='ls')
+            x += run_font.getlength(run)
 
     async def create_dsb_image(self, data, output_path=None):
         """
@@ -770,9 +824,9 @@ class ImageGenerator:
         num_font = oppo(45, 'SemiBold')
         row_font = oppo(28, 'Medium')
         nd_font = ImageFont.truetype(self.fonts_dir / 'LINESeedJP_TTF_Bd.ttf', 34)
-        title = self.truncate_text_to_fit(draw, song_data.get('title', '未知'), title_font, 1050)
+        title = self._truncate_title(song_data.get('title', '未知'), title_font, 1050)
         artist = self.truncate_text_to_fit(draw, song_data.get('artist', '未知'), artist_font, 1050)
-        draw.text((390, 237), self.trans_title(title), font=title_font, fill='black')
+        self._draw_title(draw, (390, 237), title, title_font)
         draw.text((390, 339), artist, font=artist_font, fill='black')
         for x, value in [
             (410, song_data.get('id', '未知')),
@@ -817,26 +871,47 @@ class ImageGenerator:
             output_path = self.temp_dir / f"song_info_{random_name}.webp"
         return str(self.save_compact_webp(canvas, output_path))
 
+    def _rating_gradient(self, size, color_name):
+        """领域色共享渲染；虹色使用二维渐变，保留参考图的上下色彩变化。"""
+        colors = self.RATING_PALETTES.get(color_name, self.RATING_PALETTES['normal'])
+        lower = {
+            'rainbow': [(189, 126, 241), (244, 139, 166), (248, 191, 115), (207, 229, 134), (64, 210, 213)],
+            'rainbow_light': [(240, 229, 252), (225, 242, 244), (159, 235, 207), (109, 232, 158)],
+        }.get(color_name, colors)
+        # 小尺寸色场插值放大，避免在最终尺寸逐像素计算。
+        gradient = Image.new('RGB', (256, 64))
+        pixels = gradient.load()
+        for x in range(256):
+            position = x / 255 * (len(colors) - 1)
+            segment = min(int(position), len(colors) - 2)
+            t = position - segment
+            top = [a * (1 - t) + b * t for a, b in zip(colors[segment], colors[segment + 1])]
+            bottom = [a * (1 - t) + b * t for a, b in zip(lower[segment], lower[segment + 1])]
+            for y in range(64):
+                v = y / 63
+                pixels[x, y] = tuple(round(a * (1 - v) + b * v) for a, b in zip(top, bottom))
+        return gradient.resize(size, Image.Resampling.BILINEAR).convert('RGBA')
+
+    @staticmethod
+    def _name_frame_color(rating_possession):
+        # 当前 API 只有 rainbow（虹）；姓名牌显示浅虹。
+        # 深虹调色板继续供数值 Rating 使用，未来领域枚举扩展时再接入。
+        return 'rainbow_light' if rating_possession == 'rainbow' else rating_possession
+
     def _fill_name_frame(self, canvas, points, rating_possession):
-        """在已有阴影框上填充玩家领域颜色，普通领域为不透明纯白。"""
-        colors = self.RATING_PALETTES.get(rating_possession, self.RATING_PALETTES['normal'])
+        self._fill_palette_frame(canvas, points, self._name_frame_color(rating_possession))
+
+    def _fill_palette_frame(self, canvas, points, color_name):
+        """在已有阴影框上填充底色，普通领域为不透明纯白。"""
         left, top = min(x for x, y in points), min(y for x, y in points)
         width = max(x for x, y in points) - left + 1
         height = max(y for x, y in points) - top + 1
-        gradient = Image.new('RGBA', (width, height))
-        painter = ImageDraw.Draw(gradient)
-        for x in range(width):
-            position = x / max(width - 1, 1) * (len(colors) - 1)
-            segment = min(int(position), len(colors) - 2)
-            t = position - segment
-            color = tuple(round(a * (1 - t) + b * t)
-                          for a, b in zip(colors[segment], colors[segment + 1])) + (255,)
-            painter.line((x, 0, x, height - 1), fill=color)
+        gradient = self._rating_gradient((width, height), color_name)
         mask = Image.new('L', gradient.size)
         ImageDraw.Draw(mask).polygon([(x - left, y - top) for x, y in points], fill=255)
         canvas.paste(gradient, (left, top), mask)
 
-    def _draw_rating_shadow(self, canvas, position, text, font, anchor, light_background=False):
+    def _draw_rating_shadow(self, canvas, position, text, font, anchor):
         """标题与大小数字在所有底色上共用同一套轻阴影。"""
         return self.draw_blurred_text(
             canvas, position, text, font, fill=(255, 255, 255, 255),
@@ -864,7 +939,7 @@ class ImageGenerator:
         number_left = label_right + 32
         return number_left + width / 2, math.ceil(number_left + width + 40), round(label_right + 16)
 
-    def _create_b30_background(self, rating_possession="normal", rating=0.0, best30_only=False, best30_title="Best 30", section_ratings=(0.0, 0.0)):
+    def _create_b30_background(self, rating_possession="normal", rating=0.0, best30_only=False, best30_title="Best 30"):
         """将横版背景逆时针旋转，动态绘制 B30/N20 模板。"""
         background_path = self.bgs_dir / 'verse_bg.png'
         if background_path.exists():
@@ -882,28 +957,12 @@ class ImageGenerator:
         green = (0, 204, 107, 255)
         purple = (165, 89, 255, 255)
 
-        palettes = self.RATING_PALETTES
-
-        def gradient_panel(points, colors):
+        def gradient_panel(points, color_name):
             nonlocal canvas
             canvas = self.draw_shadow_parallelogram(
                 canvas, points, fill='white', shadow_offset=(2, 3), blur_radius=8,
             )
-            left, top = min(x for x, y in points), min(y for x, y in points)
-            width = max(x for x, y in points) - left + 1
-            height = max(y for x, y in points) - top + 1
-            gradient = Image.new('RGBA', (width, height))
-            painter = ImageDraw.Draw(gradient)
-            for x in range(width):
-                position = x / max(width - 1, 1) * (len(colors) - 1)
-                segment = min(int(position), len(colors) - 2)
-                t = position - segment
-                color = tuple(round(a * (1 - t) + b * t)
-                              for a, b in zip(colors[segment], colors[segment + 1])) + (255,)
-                painter.line((x, 0, x, height - 1), fill=color)
-            mask = Image.new('L', gradient.size)
-            ImageDraw.Draw(mask).polygon([(x - left, y - top) for x, y in points], fill=255)
-            canvas.paste(gradient, (left, top), mask)
+            self._fill_palette_frame(canvas, points, color_name)
 
         # 数值颜色与领域颜色独立；按展示精度消除浮点边界误差。
         rating_hundredths = int(rating * 100 + 1e-10)
@@ -918,9 +977,9 @@ class ImageGenerator:
         _, rating_right, _ = self._rating_bar_layout(top_title, rating, 630)
         gradient_panel([(600, 137), (rating_right + 11, 137),
                         (rating_right - 11, 211), (578, 211)],
-                       palettes[rating_color])
+                       rating_color)
         gradient_panel([(86, 89), (620, 89), (583, 211), (50, 211)],
-                       palettes.get(rating_possession, palettes['normal']))
+                       self._name_frame_color(rating_possession))
         draw = ImageDraw.Draw(canvas)
         draw.polygon([(86, 89), (104, 89), (68, 211), (50, 211)], fill=green)
         draw.polygon([(602, 89), (620, 89), (583, 211), (565, 211)], fill=purple)
@@ -930,14 +989,13 @@ class ImageGenerator:
         rating_label_font = ImageFont.truetype(self.fonts_dir / 'OPPO Sans 4.0.ttf', 46)
         rating_label_font.set_variation_by_name('Bold')
 
-        def label(position, text, font, anchor='lm', strong_shadow=False):
+        def label(position, text, font, anchor='lm'):
             nonlocal canvas, draw
-            canvas = self._draw_rating_shadow(canvas, position, text, font, anchor, strong_shadow)
+            canvas = self._draw_rating_shadow(canvas, position, text, font, anchor)
             draw = ImageDraw.Draw(canvas)
             draw.text(position, text, font=font, fill='white', anchor=anchor)
 
-        label((630, 178 if best30_only else 174), top_title, rating_label_font,
-              strong_shadow=rating_color in ('platina', 'rainbow_light'))
+        label((630, 178 if best30_only else 174), top_title, rating_label_font)
         for top, title, left_color, right_color in [
             (270, 'Best 30', green, purple),
             (1483, 'New 20', purple, green),
@@ -970,7 +1028,7 @@ class ImageGenerator:
         # 玩家昵称
         name_font = ImageFont.truetype(self.fonts_dir / 'LINESeedJP_TTF_Bd.ttf', 64)
         name_x = 334
-        name_y = 150
+        name_y = 153
 
         # 计算Rating
         b30, n20, b50 = 0, 0, 0
@@ -987,7 +1045,7 @@ class ImageGenerator:
             # 单区榜单只使用实际展示的 30 张成绩，空位计零。
             b50 = sum(int(song.get('rating', 0) * 100 + 1e-10) / 100
                       for song in songs_data.get('bests', [])[:30]) / 30
-        canvas = self._create_b30_background(rating_possession, b50, best30_only, best30_title, (b30, n20))
+        canvas = self._create_b30_background(rating_possession, b50, best30_only, best30_title)
         
         jacket_size = 140
         jacket_radius = 15
@@ -1027,11 +1085,9 @@ class ImageGenerator:
                    + rating_parts(n20, 993, 1532, 48, 38))
         if best30_only:
             numbers = numbers[:2]
-        light_rating = 1525 <= int(b50 * 100 + 1e-10) < 1700
-        for number_index, item in enumerate(numbers):
-            strong_shadow = light_rating and number_index < 2
+        for item in numbers:
             canvas = self._draw_rating_shadow(
-                canvas, item['position'], item['text'], item['font'], item['anchor'], strong_shadow,
+                canvas, item['position'], item['text'], item['font'], item['anchor'],
             )
         text_data.extend(numbers)
 
@@ -1056,14 +1112,8 @@ class ImageGenerator:
         const_y0 = 470
 
         # 角标
-        right_x0 = 360
-        bottom_y0 = 514
         leg_len1 = 25
         leg_len2 = 50
-        p1_x0, p1_y0 = right_x0, bottom_y0 - leg_len2
-        p2_x0, p2_y0 = right_x0, bottom_y0 - leg_len1
-        p3_x0, p3_y0 = right_x0 - leg_len1, bottom_y0
-        p4_x0, p4_y0 = right_x0 - leg_len2, bottom_y0
 
         # 难度标
         tan_a = 3
@@ -1125,7 +1175,7 @@ class ImageGenerator:
                 canvas.paste(text_img, (jacket_x, jacket_y), text_img)
 
             # 文字部分
-            title_text = self.truncate_text_to_fit(draw, song.get('song_name', 'Unknown Song'), title_font, 200)
+            title_text = self._truncate_title(song.get('song_name', 'Unknown Song'), title_font, 200)
             title_x = title_x0 + (index % 5) * delta_x
             title_y = title_y0 + (index // 5) * delta_y + new_dy
 
@@ -1138,7 +1188,8 @@ class ImageGenerator:
             text_data_extend = [
                 {
                     # 曲名
-                    'text': self.trans_title(title_text),
+                    'text': title_text,
+                    'title_fallback': True,
                     'position': (title_x, title_y),
                     'font': title_font,
                     'color': 'black',
@@ -1234,6 +1285,9 @@ class ImageGenerator:
 
         # 添加文字
         for item in text_data:
+            if item.get('title_fallback'):
+                self._draw_title(draw, item['position'], item['text'], item['font'], item['color'])
+                continue
             draw.text(item['position'], item['text'], 
                     fill=item['color'], font=item['font'],
                     anchor=item.get('anchor'))
