@@ -16,7 +16,7 @@ from .resource_manager import ResourceManager
 
 class ImageGenerator:
     SONG_GENRE_NAMES = {
-        'POPS&ANIME': '流行 & 动漫',
+        'POPS & ANIME': '流行 & 动漫',
         'niconico': 'niconico',
         '東方Project': '东方Project',
         'VARIETY': '其他游戏',
