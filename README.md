@@ -24,5 +24,6 @@
 | $\text{/max30}$ | 查询理论 $\text{B30}$ 表 |
 | $\text{/max50}$ | 查询 $\text{B30 + N20}$ 理论 $\text{Rating}$ 表 |
 | <font color=red>$\text{/list}$ [版本、难度或定数]</font> | 查询指定版本、难度或定数的谱面的所有分数 |
+| `/list ult` 或 `/list ultima` | 查询所有 ULTIMA 谱面分数，按等级从高到低分组；追加 `-nolevel` 合并显示，分组标题为 `ULT` |
 | <font color=red>$\text{/overpower level/version/genre}$</font> | 查询全曲 $\text{OVERPOWER}$ （只计算最高难度谱） <br> 参数为分类（等级，版本，曲目类型），默认为等级 |
 | <font color=red>$\text{/ajc30 /aj30 /fc30}$</font> | 查询 $\text{AJC 30 / AJ 30 / FC 30}$ |

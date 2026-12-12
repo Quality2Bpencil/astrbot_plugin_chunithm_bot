@@ -1468,6 +1468,7 @@ class ResourceManager:
         return song_list
     
     async def get_list(self, param, qq_number, total_time=10, no_const=False, no_level=False):
+        param = param.strip().lower()
         if no_const and no_level:
             return self._query_error(
                 "invalid_param",
@@ -1478,10 +1479,14 @@ class ResourceManager:
                 "invalid_param",
                 "noconst 选项仅适用于整数等级，例如 /list 14 -noconst。"
             )
-        if no_level and not any(param in aliases for aliases in self.version_abbr.values()):
+        if no_level and param not in ("ult", "ultima") and not any(param in aliases for aliases in self.version_abbr.values()):
             return self._query_error(
                 "invalid_param",
-                "nolevel 选项仅适用于版本查询，例如 /list origin -nolevel。"
+                "nolevel 选项仅适用于版本或 ULTIMA 查询，例如 /list ult -nolevel。"
+            )
+        if param in ('ult', 'ultima'):
+            return await self._get_list_grouped(
+                param, qq_number, total_time, no_level=no_level, ultima_only=True
             )
         min_const, max_const = self.level_map.get(param, (0, 0))
         if min_const != 0 or max_const != 0:
@@ -1656,18 +1661,22 @@ class ResourceManager:
         return song_list
     
     async def get_list_version(self, param, qq_number, total_time=10, no_level=False):
+        return await self._get_list_grouped(param, qq_number, total_time, no_level=no_level)
+
+    async def _get_list_grouped(self, param, qq_number, total_time=10, no_level=False, ultima_only=False):
+        """版本查询与 ULTIMA 查询共用等级分组、成绩合并及统计。"""
         version = 0
         for key, value in self.version_abbr.items():
             if param in value:
                 version = key
                 break
-        if version == 0:
+        if version == 0 and not ultima_only:
             logger.error("版本参数错误！")
             return self._query_error(
                 "invalid_param",
                 "版本参数不正确，请检查版本名称后重试。"
             )
-        version_name = self.version_abbr_map.get(version, "未知版本")
+        version_name = "ULT" if ultima_only else self.version_abbr_map.get(version, "未知版本")
 
         token_data = await self.get_access_token(qq_number)
 
@@ -1690,7 +1699,7 @@ class ResourceManager:
             return self._query_error("api_error", "查询 list 失败，请稍后重试。")
         
         song_list = {}
-        level = 15
+        level = 16
         while level >= 1:
             song_list[str(level) + "+"] = {
                 'songs': {},
@@ -1728,11 +1737,11 @@ class ResourceManager:
             song_id = song.get('id', 9999)
             if song_id >= 8000: # WE谱
                 continue
-            if song.get('version', 0) != version: # 确保版本正确
+            if not ultima_only and song.get('version', 0) != version: # 版本查询才限制版本
                 continue
             for difficulty in song['difficulties']:
                 level_index = difficulty['difficulty']
-                if level_index < 3: # 只统计紫谱和黑谱
+                if (ultima_only and level_index != 4) or (not ultima_only and level_index < 3):
                     continue
                 level = difficulty['level']
                 const = difficulty['level_value']
@@ -1752,7 +1761,7 @@ class ResourceManager:
         if not song_list:
             return self._query_error(
                 "no_songs",
-                "当前曲目数据中没有符合该版本的歌曲，请刷新曲目数据后重试。"
+                "当前曲目数据中没有 ULTIMA 谱面。" if ultima_only else "当前曲目数据中没有符合该版本的歌曲，请刷新曲目数据后重试。"
             )
 
         for score in data:
@@ -1760,6 +1769,10 @@ class ResourceManager:
             if song_id not in self.song_map or song_id >= 8000 or self.song_map[song_id].get('disabled') is True: # 防止删除曲的成绩引发bug，WE谱不计入榜单
                 continue
             level_index = score.get('level_index', 0)
+            if not isinstance(level_index, int) or not 0 <= level_index < len(self.song_map[song_id]['difficulties']):
+                continue
+            if ultima_only and level_index != 4:
+                continue
             level = self.song_map[song_id]['difficulties'][level_index].get('level', "0")
             score_point = score.get('score', 0)
             full_combo = score.get('full_combo', '')
@@ -1769,7 +1782,7 @@ class ResourceManager:
                 continue
             if score_point > song_list[level]['songs'][(song_id, level_index)]['score']:
                 song_list[level]['songs'][(song_id, level_index)]['score'] = score_point
-            if self.fullcombo_rank[full_combo] > self.fullcombo_rank[song_list[level]['songs'][(song_id, level_index)]['full_combo']]:
+            if self.fullcombo_rank.get(full_combo, 0) > self.fullcombo_rank[song_list[level]['songs'][(song_id, level_index)]['full_combo']]:
                 song_list[level]['songs'][(song_id, level_index)]['full_combo'] = full_combo
             song_list[level]['songs'][(song_id, level_index)]['user_op'] = max(song_list[level]['songs'][(song_id, level_index)]['user_op'], self.calc_overpower(score))
 

@@ -486,10 +486,10 @@ class ChunithmBot(Star):
                 param = " ".join(parts[1:option_index])
                 option = parts[option_index].lower()
                 if option_index == 1 or option not in ("-noconst", "-nolevel") or len(parts) > option_index + 1:
-                    yield event.plain_result("指令格式错误，正确格式：/list [难度/定数/版本] (-noconst/-nolevel)")
+                    yield event.plain_result("指令格式错误，正确格式：/list [难度/定数/版本/ult] (-noconst/-nolevel)")
                     return
             if not param:
-                yield event.plain_result("指令格式错误，正确格式：/list [难度/定数/版本] (-noconst/-nolevel)")
+                yield event.plain_result("指令格式错误，正确格式：/list [难度/定数/版本/ult] (-noconst/-nolevel)")
                 return
             no_const = option == "-noconst"
             no_level = option == "-nolevel"
@@ -523,7 +523,7 @@ class ChunithmBot(Star):
             else:
                 yield event.plain_result("图片生成失败")
         else:
-            yield event.plain_result("指令格式错误，正确格式：/list [难度/定数/版本]")
+            yield event.plain_result("指令格式错误，正确格式：/list [难度/定数/版本/ult]")
 
     @filter.command("s_refresh")
     async def cmd_refresh(self, event: AstrMessageEvent):
