@@ -538,3 +538,7 @@ class ChunithmBot(Star):
 
             self.res_mgr.load_config()
             logger.info(f"导入config成功！")
+
+
+# AstrBot 的旧版发现路径只识别 Main 或 *Plugin；复用同一类，不重复注册。
+Main = ChunithmBot
