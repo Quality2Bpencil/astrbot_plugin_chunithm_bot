@@ -48,8 +48,9 @@ class ChunithmBot(Star):
         if not self._initialize_task.done():
             self._initialize_task.cancel()
         await asyncio.gather(self._initialize_task, return_exceptions=True)
+        # 先停止回调入口并等待在途授权，再释放它依赖的 HTTP 客户端。
+        await asyncio.to_thread(self.web_server.stop)
         await self.res_mgr.close()
-        self.web_server.stop()
 
     @staticmethod
     def _get_query_error_message(result):
