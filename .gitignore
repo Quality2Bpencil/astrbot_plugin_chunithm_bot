@@ -36,6 +36,14 @@ MANIFEST
 pip-log.txt
 pip-delete-this-directory.txt
 
+# Local Python tests
+tests/
+test/
+test.py
+test_*.py
+*_test.py
+.venv-network-tests/
+
 # Unit test / coverage reports
 htmlcov/
 .tox/

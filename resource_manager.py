@@ -1,6 +1,7 @@
 import aiohttp
 import asyncio
 import json
+from tempfile import NamedTemporaryFile
 import random
 import math
 import re
@@ -33,6 +34,8 @@ class ResourceManager:
         self.songs_file = self.plugin_dir / "songs.json"
         self.songs = []
         self.song_map = {}
+        self.playable_song_map = {}
+        self._refresh_lock = asyncio.Lock()
         self.version_map = {0: "UNKNOWN"}
         self.temp_dir = self.plugin_dir / "temp_images"
         self.temp_dir.mkdir(exist_ok=True)
@@ -134,7 +137,7 @@ class ResourceManager:
         upper = max(item[1] for item in ranges)
         candidates = []
         seen = set()
-        for song in self.songs:
+        for song in self.playable_song_map.values():
             for chart in song.get("difficulties", []):
                 index = chart.get("difficulty")
                 # WORLD'S END 使用星级，不属于普通难度/定数体系。
@@ -509,40 +512,63 @@ class ResourceManager:
             'refresh_token': refresh_token,
         })
 
-    async def load_data(self, force_refresh: bool = False) -> list:
-        """
-        加载歌曲数据（优先本地，可选强制刷新）
-        
-        Returns:
-            list: 歌曲列表
-        """
-        if force_refresh: # or len(self.VERSION_MAP) <= 1:
-            await self.fetch_from_api()
-            return self.songs
-        
-        # 尝试从本地加载
-        if self.songs_file.exists():
-            self.song_map = {}
+    @staticmethod
+    def _catalog_indexes(songs, versions):
+        if not isinstance(songs, list) or not songs or not isinstance(versions, list):
+            raise ValueError("曲库格式异常")
+        complete, playable = {}, {}
+        dated = any('release_date' in song for song in songs)
+        for song in songs:
+            sid = song['id']
+            charts = song['difficulties']
+            if (type(sid) is not int or sid in complete or not isinstance(song.get('title'), str)
+                    or not isinstance(charts, list) or not charts):
+                raise ValueError("曲目格式异常")
+            complete[sid] = song
+            if sid >= 8000 or song.get('disabled') or charts[0]['difficulty'] == 5:
+                continue
+            # 老缓存整库没有日期字段，仍允许查询。
+            if dated and not (song.get('release_date') or '').strip():
+                continue
+            for index, chart in enumerate(charts):
+                value = chart['level_value']
+                if (chart['difficulty'] != index or type(value) not in (int, float)
+                        or not math.isfinite(value)):
+                    raise ValueError("谱面格式异常")
+            playable[sid] = song
+        names = {0: 'UNKNOWN', **{v['version']: v.get('title', '未知') for v in versions}}
+        return complete, playable, names
+
+    async def load_data(self, force_refresh=False):
+        if not force_refresh and self.songs_file.exists():
             try:
-                with open(self.songs_file, 'r', encoding='utf-8') as f:
+                with self.songs_file.open(encoding='utf-8') as f:
                     data = json.load(f)
-                    self.songs = data.get('songs', [])
-                    for song in self.songs:
-                        self.song_map[song.get('id', 0)] = song
-                    versions = data.get('versions', [])
-                    for version in versions:
-                        self.version_map[version.get('version', 0)] = version.get('title', '未知')
-                logger.info(f"从本地加载了 {len(self.songs)} 首歌曲")
-                return self.songs
-            except Exception as e:
-                logger.error(f"读取本地文件失败: {e}")
-        
-        # 本地没有，从API获取
+                songs = data['songs']
+                indexes = self._catalog_indexes(songs, data.get('versions', []))
+                self.song_map, self.playable_song_map, self.version_map = indexes
+                self.songs = songs
+                return songs
+            except Exception as exc:
+                logger.error(f"读取本地曲库失败: {type(exc).__name__}")
         await self.fetch_from_api()
         return self.songs
-    
+
+    def _save_catalog(self, songs, versions):
+        f = NamedTemporaryFile(mode='w', encoding='utf-8', dir=self.songs_file.parent, delete=False)
+        temp = Path(f.name)
+        try:
+            with f:
+                json.dump({'songs': songs, 'versions': versions}, f, ensure_ascii=False, indent=2)
+            temp.replace(self.songs_file)
+        finally:
+            temp.unlink(missing_ok=True)
+
     async def fetch_from_api(self):
-        """公共资源成功响应不带 success/data 包装。"""
+        async with self._refresh_lock:
+            return await self._refresh_catalog()
+
+    async def _refresh_catalog(self):
         logger.info("正在从API加载曲目数据...")
         try:
             status, data = await self._http.request_json(
@@ -554,7 +580,8 @@ class ResourceManager:
                 raise ValueError(f'歌曲API返回错误: HTTP {status}')
             songs = data['songs']
             versions = data.get('versions', [])
-            alias_map = {}
+            indexes = self._catalog_indexes(songs, versions)
+            result = 'ok'
             try:
                 status, aliases = await self._http.request_json(
                     'GET', 'https://maimai.lxns.net/api/v0/chunithm/alias/list', total_time=30,
@@ -562,22 +589,24 @@ class ResourceManager:
                 if status != 200 or not isinstance(aliases, dict) or not isinstance(aliases.get('aliases'), list):
                     raise ValueError(f'别名API返回错误: HTTP {status}')
                 alias_map = {item['song_id']: item['aliases'] for item in aliases['aliases']}
-                logger.info(f'获取到 {len(alias_map)} 首歌曲的别名')
+                if not alias_map or any(type(k) is not int or not isinstance(v, list)
+                                        or not all(isinstance(a, str) for a in v)
+                                        for k, v in alias_map.items()):
+                    raise ValueError("别名数据异常")
             except (aiohttp.ClientError, OSError, ValueError, KeyError, TypeError) as exc:
-                logger.warning(f'别名加载失败，仍保留曲目数据: {type(exc).__name__}')
+                result = 'songs_only'
+                alias_map = {sid: song.get('aliases', []) for sid, song in self.song_map.items()}
+                logger.warning(f'别名加载失败，保留已有别名: {type(exc).__name__}')
             for song in songs:
                 song['aliases'] = alias_map.get(song['id'], [])
-            with open(self.songs_file, 'w', encoding='utf-8') as f:
-                json.dump({'songs': songs, 'versions': versions}, f, ensure_ascii=False, indent=2)
+            self._save_catalog(songs, versions)
             self.songs = songs
-            self.song_map = {song['id']: song for song in songs}
-            self.version_map = {0: 'UNKNOWN', **{
-                version['version']: version.get('title', '未知') for version in versions
-            }}
+            self.song_map, self.playable_song_map, self.version_map = indexes
             logger.info(f'从API加载了 {len(songs)} 首歌曲')
+            return result
         except Exception as exc:
-            # 暂时的网络失败不清空已有曲库。
             logger.error(f'加载曲目数据失败，保留已有数据: {type(exc).__name__}')
+            return 'failed'
 
     def cleanup_old_files(self, max_age_hours=1):
         """
@@ -738,6 +767,29 @@ class ResourceManager:
 
         return data
 
+    def valid_scores(self, scores, *, require_rating=False):
+        skipped = 0
+        for score in scores:
+            if not isinstance(score, dict):
+                skipped += 1
+                continue
+            sid, index = score.get('id'), score.get('level_index')
+            song = self.playable_song_map.get(sid) if type(sid) is int else None
+            points = score.get('score')
+            rating = score.get('rating', None if require_rating else 0)
+            if (not song or type(index) is not int or not 0 <= index < len(song['difficulties'])
+                    or type(points) is not int or not 0 <= points <= 1010000
+                    or type(rating) not in (float, int) or not 0 <= rating < 100):
+                skipped += 1
+                continue
+            combo = score.get('full_combo')
+            if not isinstance(combo, str) or combo not in self.fullcombo_rank:
+                combo = None
+            yield dict(score, full_combo=combo, song_name=song['title'],
+                       level_value=song['difficulties'][index]['level_value'])
+        if skipped:
+            logger.debug(f"已跳过 {skipped} 条不可用或异常成绩")
+
     async def get_b30(self, friend_code, total_time=10):
         url = f"https://maimai.lxns.net/api/v0/chunithm/player/{friend_code}/bests"
         data = await self.get_from_developer_api(url=url, total_time=total_time, return_error=True)
@@ -750,23 +802,15 @@ class ResourceManager:
             return self._query_error("api_error", "暂时无法获取 B30 成绩，请稍后重试。")
         if not isinstance(data, dict) or any(
             not isinstance(data.get(key, []), list)
-            or any(not isinstance(score, dict) for score in data.get(key, []))
             for key in ('bests', 'new_bests')
         ):
             logger.error("查询b30失败：成绩响应格式异常")
             return self._query_error("api_response_invalid", "落雪返回的 B30 成绩格式异常，请稍后重试。")
         logger.info("查询b30成功！")
 
-        for score in data.get('bests', []):
-            if 'id' in score:
-                jacket_path = await self.get_jacket(score['id'])
-                score['jacket_path'] = jacket_path
-
-        for score in data.get('new_bests', []):
-            if 'id' in score:
-                jacket_path = await self.get_jacket(score['id'])
-                score['jacket_path'] = jacket_path
-
+        for key in ('bests', 'new_bests', 'selections'):
+            rows = data.get(key)
+            data[key] = list(self.valid_scores(rows, require_rating=True)) if isinstance(rows, list) else []
         return data
         
     async def get_overpower_level(self, qq_number: str, total_time=10):
@@ -787,7 +831,7 @@ class ResourceManager:
         if self._is_query_error(data):
             logger.error("查询overpower失败！")
             return data
-        if data is None:
+        if not isinstance(data, list):
             return self._query_error("api_error", "查询 OVERPOWER 失败，请稍后重试。")
         
         #score = data[0]
@@ -803,9 +847,7 @@ class ResourceManager:
         sssp_cnt = {}
         sss_cnt = {}
 
-        for song in self.songs:
-            if song.get('disabled') is True:
-                continue
+        for song in self.playable_song_map.values():
             # 紫谱
             if len(song.get("difficulties", [{}])) == 4:
                 level = song.get("difficulties", [{}])[3].get("level", '0')
@@ -842,12 +884,10 @@ class ResourceManager:
 
         op_list = {} # 防止有重复的成绩，dict的格式为：(song_id, level_index): (overpower, full_combo, rank)
         
-        for score in data:
-            song_id = score.get('id', 9999)
-            if song_id not in self.song_map or song_id >= 8000 or self.song_map[song_id].get('disabled') is True: # 防止删除曲的成绩引发bug，WE谱不计入榜单
-                continue
+        for score in self.valid_scores(data):
+            song_id = score['id']
             level_index = score.get('level_index')
-            overpower = self.calc_overpower(score)
+            overpower = self._score_op(score)
             full_combo = score.get('full_combo')
             rank = score.get('rank')
             if (level_index != 3 and level_index != 4) or song_id is None or overpower is None:
@@ -942,7 +982,7 @@ class ResourceManager:
         if self._is_query_error(data):
             logger.error("查询overpower失败！")
             return data
-        if data is None:
+        if not isinstance(data, list):
             return self._query_error("api_error", "查询 OVERPOWER 失败，请稍后重试。")
         
         version_list = []
@@ -955,12 +995,10 @@ class ResourceManager:
         sssp_cnt = {}
         sss_cnt = {}
 
-        for song in self.songs:
-            if song.get('disabled') is True:
-                continue
+        for song in self.playable_song_map.values():
             # 紫谱
             if len(song.get("difficulties", [{}])) == 4:
-                version = song.get("difficulties", [{}])[3].get("version", '0')
+                version = song.get("difficulties", [{}])[3].get("version", 0)
                 const = song.get("difficulties", [{}])[3].get("level_value", 0)
                 if version not in version_list:
                     version_list.append(version)
@@ -977,7 +1015,7 @@ class ResourceManager:
 
             # 黑谱
             if len(song.get("difficulties", [{}])) == 5:
-                version = song.get("difficulties", [{}])[4].get("version", '0')
+                version = song.get("difficulties", [{}])[4].get("version", 0)
                 const = song.get("difficulties", [{}])[4].get("level_value", 0)
                 if version not in version_list:
                     version_list.append(version)
@@ -994,12 +1032,10 @@ class ResourceManager:
 
         op_list = {} # 防止有重复的成绩，dict的格式为：song_id: (overpower, full_combo, rank)
         
-        for score in data:
-            song_id = score.get('id', 9999)
-            if song_id not in self.song_map or song_id >= 8000 or self.song_map[song_id].get('disabled') is True: # 防止删除曲的成绩引发bug，WE谱不计入榜单
-                continue
+        for score in self.valid_scores(data):
+            song_id = score['id']
             level_index = score.get('level_index')
-            overpower = self.calc_overpower(score)
+            overpower = self._score_op(score)
             full_combo = score.get('full_combo')
             rank = score.get('rank')
             if (level_index != 3 and level_index != 4) or song_id is None or overpower is None:
@@ -1017,7 +1053,7 @@ class ResourceManager:
         for key, value in op_list.items(): # value 为 (overpower, full_combo, rank)
             song_id = key
             overpower, full_combo, rank = value
-            version = self.song_map[song_id].get('version', 0)
+            version = self.song_map[song_id]['difficulties'][-1].get('version', 0)
 
             user_op[version] += overpower
 
@@ -1094,7 +1130,7 @@ class ResourceManager:
         if self._is_query_error(data):
             logger.error("查询overpower失败！")
             return data
-        if data is None:
+        if not isinstance(data, list):
             return self._query_error("api_error", "查询 OVERPOWER 失败，请稍后重试。")
         
         genre_list = []
@@ -1107,9 +1143,7 @@ class ResourceManager:
         sssp_cnt = {}
         sss_cnt = {}
 
-        for song in self.songs:
-            if song.get('disabled') is True:
-                continue
+        for song in self.playable_song_map.values():
             # 紫谱
             if len(song.get("difficulties", [{}])) == 4:
                 genre = song.get("genre", '未知')
@@ -1148,12 +1182,10 @@ class ResourceManager:
         genre_list = [genre for genre in genre_list if genre in total_op]
         op_list = {} # 防止有重复的成绩，dict的格式为：song_id: (overpower, full_combo, rank)
         
-        for score in data:
-            song_id = score.get('id', 9999)
-            if song_id not in self.song_map or song_id >= 8000 or self.song_map[song_id].get('disabled') is True: # 防止删除曲的成绩引发bug，WE谱不计入榜单
-                continue
+        for score in self.valid_scores(data):
+            song_id = score['id']
             level_index = score.get('level_index')
-            overpower = self.calc_overpower(score)
+            overpower = self._score_op(score)
             full_combo = score.get('full_combo')
             rank = score.get('rank')
             if (level_index != 3 and level_index != 4) or song_id is None or overpower is None:
@@ -1229,11 +1261,14 @@ class ResourceManager:
 
         return result
     
-    def calc_overpower(self, score) -> float:
-        score_point = score.get('score', 0)
-        level_index = score.get('level_index', 0)
-        song_id = score.get('id', 0)
-        const = self.song_map[song_id]['difficulties'][level_index].get('level_value', 0)
+    def calc_overpower(self, score) -> float | None:
+        row = next(self.valid_scores([score]), None)
+        return self._score_op(row) if row else None
+
+    @staticmethod
+    def _score_op(score):
+        score_point = score['score']
+        const = score['level_value']
         rating = score.get('rating', 0)
         full_combo = score.get('full_combo', '')
         if not isinstance(const, (int, float)) or isinstance(const, bool) or not math.isfinite(const):
@@ -1291,24 +1326,11 @@ class ResourceManager:
         if not isinstance(data, list):
             return self._query_error('api_error', '暂时无法获取全部成绩，请稍后重试。')
         charts = {}
-        for score in data:
-            if not isinstance(score, dict) or ranks.get(score.get('full_combo'), 0) < required:
+        for item in self.valid_scores(data, require_rating=True):
+            if ranks.get(item['full_combo'], 0) < required:
                 continue
-            song_id = score.get('id')
-            song = self.song_map.get(song_id)
-            if song is None or song.get('disabled') is True or song_id >= 8000:
-                continue
-            index = score.get('level_index')
-            if not isinstance(index, int) or not 0 <= index < len(song['difficulties']):
-                continue
-            const = song['difficulties'][index].get('level_value')
-            rating = score.get('rating')
-            if not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
-                       for v in (const, rating)):
-                continue
-            item = dict(score, song_name=song['title'], level_value=const)
-            key = (song_id, index)
-            if key not in charts or (rating, score.get('score', 0)) > (charts[key]['rating'], charts[key].get('score', 0)):
+            key = (item['id'], item['level_index'])
+            if key not in charts or (item['rating'], item['score']) > (charts[key]['rating'], charts[key].get('score', 0)):
                 charts[key] = item
         selected = sorted(charts.values(), key=lambda item: (
             -item['level_value'], -item['rating'], -item.get('score', 0), item['id'], item['level_index']
@@ -1319,10 +1341,7 @@ class ResourceManager:
         """合并 bests 接口各版本成绩，按谱面去重后取 Rating Top 30。"""
         charts = {}
         for key in ('bests', 'new_bests', 'selections'):
-            for score in data.get(key, []) or []:
-                song = self.song_map.get(score.get('id'))
-                if song is None or song.get('disabled') is True or score['id'] >= 8000:
-                    continue
+            for score in self.valid_scores(data.get(key) or [], require_rating=True):
                 chart = (score['id'], score.get('level_index', 0))
                 if chart not in charts or score.get('rating', 0) > charts[chart].get('rating', 0):
                     charts[chart] = score
@@ -1330,9 +1349,7 @@ class ResourceManager:
 
     async def get_max30(self):
         charts = []
-        for song in self.songs:
-            if song.get('disabled') is True or song.get('id', 9999) >= 8000:
-                continue
+        for song in self.playable_song_map.values():
             for difficulty in song['difficulties']:
                 const = difficulty['level_value']
                 charts.append(dict(
@@ -1350,7 +1367,7 @@ class ResourceManager:
         b30_lowest = 0
         n20_lowest = 0
 
-        for song in self.songs:
+        for song in self.playable_song_map.values():
             if song.get('id', 9999) >= 8000: # WE谱
                 continue
             if song['version'] == new_version1 or song['version'] == new_version2:
@@ -1447,7 +1464,7 @@ class ResourceManager:
             song_list[const] = []
             const -= 0.1
 
-        for song in self.songs:
+        for song in self.playable_song_map.values():
             song_id = song.get('id', 9999)
             title = song.get('title', 'UNKNOWN')
             if song_id >= 8000: # WE谱
@@ -1521,7 +1538,7 @@ class ResourceManager:
         if self._is_query_error(data):
             logger.error("查询list失败！")
             return data
-        if data is None:
+        if not isinstance(data, list):
             return self._query_error("api_error", "查询 list 失败，请稍后重试。")
 
         min_const, max_const = self.level_map.get(param, (0, 0))
@@ -1545,9 +1562,7 @@ class ResourceManager:
             }
             const -= 0.1
 
-        for song in self.songs:
-            if song.get('disabled') is True:
-                continue
+        for song in self.playable_song_map.values():
             song_id = song.get('id', 9999)
             title = song.get('title', 'UNKNOWN')
             if song_id >= 8000: # WE谱
@@ -1577,10 +1592,8 @@ class ResourceManager:
                 "当前曲目数据中没有符合该定数范围的歌曲，请刷新曲目数据后重试。"
             )
 
-        for score in data:
-            song_id = score.get('id', 9999)
-            if song_id not in self.song_map or song_id >= 8000 or self.song_map[song_id].get('disabled') is True: # 防止删除曲的成绩引发bug，WE谱不计入榜单
-                continue
+        for score in self.valid_scores(data):
+            song_id = score['id']
             level_index = score.get('level_index', 0)
             const = self.song_map[song_id]['difficulties'][level_index].get('level_value', 0)
             const = round(const, 1) # 避免浮点数精度问题
@@ -1594,7 +1607,7 @@ class ResourceManager:
                 song_list[const]['songs'][(song_id, level_index)]['score'] = score_point
             if self.fullcombo_rank[full_combo] > self.fullcombo_rank[song_list[const]['songs'][(song_id, level_index)]['full_combo']]:
                 song_list[const]['songs'][(song_id, level_index)]['full_combo'] = full_combo
-            song_list[const]['songs'][(song_id, level_index)]['user_op'] = max(song_list[const]['songs'][(song_id, level_index)]['user_op'], self.calc_overpower(score))
+            song_list[const]['songs'][(song_id, level_index)]['user_op'] = max(song_list[const]['songs'][(song_id, level_index)]['user_op'], self._score_op(score))
 
         for const, data in song_list.items():
             songs = data['songs']
@@ -1696,7 +1709,7 @@ class ResourceManager:
         if self._is_query_error(data):
             logger.error("查询list失败！")
             return data
-        if data is None:
+        if not isinstance(data, list):
             return self._query_error("api_error", "查询 list 失败，请稍后重试。")
         
         song_list = {}
@@ -1732,9 +1745,7 @@ class ResourceManager:
             }
             level -= 1
 
-        for song in self.songs:
-            if song.get('disabled') is True:
-                continue
+        for song in self.playable_song_map.values():
             song_id = song.get('id', 9999)
             if song_id >= 8000: # WE谱
                 continue
@@ -1765,10 +1776,8 @@ class ResourceManager:
                 "当前曲目数据中没有 ULTIMA 谱面。" if ultima_only else "当前曲目数据中没有符合该版本的歌曲，请刷新曲目数据后重试。"
             )
 
-        for score in data:
-            song_id = score.get('id', 9999)
-            if song_id not in self.song_map or song_id >= 8000 or self.song_map[song_id].get('disabled') is True: # 防止删除曲的成绩引发bug，WE谱不计入榜单
-                continue
+        for score in self.valid_scores(data):
+            song_id = score['id']
             level_index = score.get('level_index', 0)
             if not isinstance(level_index, int) or not 0 <= level_index < len(self.song_map[song_id]['difficulties']):
                 continue
@@ -1785,7 +1794,7 @@ class ResourceManager:
                 song_list[level]['songs'][(song_id, level_index)]['score'] = score_point
             if self.fullcombo_rank.get(full_combo, 0) > self.fullcombo_rank[song_list[level]['songs'][(song_id, level_index)]['full_combo']]:
                 song_list[level]['songs'][(song_id, level_index)]['full_combo'] = full_combo
-            song_list[level]['songs'][(song_id, level_index)]['user_op'] = max(song_list[level]['songs'][(song_id, level_index)]['user_op'], self.calc_overpower(score))
+            song_list[level]['songs'][(song_id, level_index)]['user_op'] = max(song_list[level]['songs'][(song_id, level_index)]['user_op'], self._score_op(score))
 
         for level, data in song_list.items():
             songs = data['songs']

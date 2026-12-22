@@ -818,7 +818,9 @@ class ImageGenerator:
 
         # 使用曲目级首次配信日期，避免误用新增 ULTIMA 的配信日期。
         release_date = song_data.get('release_date')
-        if release_date is None or (isinstance(release_date, str) and not release_date.strip()):
+        if 'release_date' not in song_data:
+            release_text = '国服配信日期：未知'
+        elif release_date is None or (isinstance(release_date, str) and not release_date.strip()):
             release_text = '国服未上线'
         else:
             try:
@@ -1093,6 +1095,11 @@ class ImageGenerator:
             )
         return canvas
 
+    @staticmethod
+    def _rating_digits(rows, slots):
+        # 单曲截到百分位，空位计零，平均值截到万分位。
+        return sum(int(row['rating'] * 100 + 1e-10) for row in rows) * 100 // slots
+
     async def create_b30_image(self, songs_data, player_name="CHUNITHM", output_path=None, rating_possession="normal", best30_only=False, best30_title="Best 30"):
         """
         生成曲目信息图片（复用基础函数）
@@ -1104,22 +1111,13 @@ class ImageGenerator:
         name_x = 334
         name_y = 153
 
-        # 计算Rating
-        b30, n20, b50 = 0, 0, 0
-        for song in songs_data.get('bests', []):
-            b30 += int(song.get('rating', 0) * 100 + 1e-10) / 100
-            b50 += int(song.get('rating', 0) * 100 + 1e-10) / 100
-        for song in songs_data.get('new_bests', []):
-            n20 += int(song.get('rating', 0) * 100 + 1e-10) / 100
-            b50 += int(song.get('rating', 0) * 100 + 1e-10) / 100
-        b30 /= 30
-        n20 /= 20
-        b50 /= 50
-        if best30_only:
-            # 单区榜单只使用实际展示的 30 张成绩，空位计零。
-            b50 = sum(int(song.get('rating', 0) * 100 + 1e-10) / 100
-                      for song in songs_data.get('bests', [])[:30]) / 30
-        canvas = self._create_b30_background(rating_possession, b50, best30_only, best30_title)
+        bests = list(self.res_mgr.valid_scores(songs_data.get('bests') or [], require_rating=True))[:30]
+        new_bests = [] if best30_only else list(self.res_mgr.valid_scores(
+            songs_data.get('new_bests') or [], require_rating=True))[:20]
+        b30 = self._rating_digits(bests, 30)
+        n20 = self._rating_digits(new_bests, 20)
+        b50 = b30 if best30_only else self._rating_digits(bests + new_bests, 50)
+        canvas = self._create_b30_background(rating_possession, b50 / 10000, best30_only, best30_title)
         
         jacket_size = 140
         jacket_radius = 15
@@ -1130,8 +1128,7 @@ class ImageGenerator:
         delta_y = 182
 
         # 整组大小数字以实际墨迹边界居中，而非固定小数拼接点。
-        def rating_parts(value, center_x, baseline, large_size, small_size):
-            digits = int(value * 10000 + 1e-10)
+        def rating_parts(digits, center_x, baseline, large_size, small_size):
             large_text = f"{digits // 10000}.{digits // 100 % 100:02d}"
             small_text = f"{digits % 100:02d}"
             large_font = ImageFont.truetype(self.fonts_dir / 'OPPO Sans 4.0.ttf', large_size)
@@ -1153,7 +1150,7 @@ class ImageGenerator:
             text=unicodedata.normalize("NFKC", player_name), position=(name_x, name_y),
             font=name_font, color='black', anchor='mm',
         )]
-        top_center = self._rating_bar_layout(best30_title if best30_only else 'Rating', b50, 630)[0]
+        top_center = self._rating_bar_layout(best30_title if best30_only else 'Rating', b50 / 10000, 630)[0]
         numbers = (rating_parts(b50, top_center, 196, 56, 40)
                    + rating_parts(b30, 993, 319, 48, 38)
                    + rating_parts(n20, 993, 1532, 48, 38))
@@ -1201,9 +1198,7 @@ class ImageGenerator:
         index = 0
         new_dy = -100 if best30_only else 0
 
-        bests = list(songs_data.get('bests', []))[:30]
         bests += [None] * (30 - len(bests))
-        new_bests = [] if best30_only else list(songs_data.get('new_bests', []))[:20]
         for song in bests + new_bests:
             # New 20 要再往下一点
             if index == 30:
@@ -1216,8 +1211,7 @@ class ImageGenerator:
             song_id = song.get('id', 2353) # 其实2353是幻想即兴曲（
             jacket_path = await self.res_mgr.get_jacket(song_id)
             level_index = song.get('level_index', -1)
-            if level_index != -1:
-                const = self.res_mgr.song_map[song_id]['difficulties'][level_index]['level_value']
+            const = song['level_value']
             
             # ========== 曲绘部分 ==========
             jacket_x = jacket_x0 + (index % 5) * delta_x
@@ -1625,7 +1619,8 @@ class ImageGenerator:
                 )
 
             # 进度条
-            progress_base = min(int(progress_bar_base * value['user_op'] / value['total_op']), progress_bar_base)
+            ratio = value['user_op'] / value['total_op'] if value['total_op'] else 0
+            progress_base = min(int(progress_bar_base * ratio), progress_bar_base)
             p5_x, p5_y = bg_x0 + progress_bar_x0, bg_y0 + progress_bar_y0 + index * bg_spacing
             p6_x, p6_y = p5_x + progress_base, p5_y
             p7_x, p7_y = round(p6_x - progress_bar_height / progress_bar_tan_a), p6_y + progress_bar_height
@@ -1644,7 +1639,7 @@ class ImageGenerator:
             text_data.append(
                 {
                     # OP百分比
-                    'text': f"{math.floor(value['user_op'] / value['total_op'] * 10000 + 1e-10) / 10000:.2%}",
+                    'text': f"{math.floor(ratio * 10000 + 1e-10) / 10000:.2%}",
                     'position': (round((p5_x + p5_x + progress_bar_base) / 2), (p5_y + p7_y) // 2),
                     'font': progress_font,
                     'color': 'black',

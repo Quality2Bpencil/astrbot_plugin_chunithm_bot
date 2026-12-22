@@ -31,7 +31,6 @@ class ChunithmBot(Star):
             host="127.0.0.1",
             port=5001,
         )
-        self._initialize_task = asyncio.create_task(self.initialize())
     
     async def initialize(self):
         """初始化加载数据"""
@@ -45,9 +44,6 @@ class ChunithmBot(Star):
         logger.info(f"启动OAuth网页成功")
 
     async def terminate(self):
-        if not self._initialize_task.done():
-            self._initialize_task.cancel()
-        await asyncio.gather(self._initialize_task, return_exceptions=True)
         # 先停止回调入口并等待在途授权，再释放它依赖的 HTTP 客户端。
         await asyncio.to_thread(self.web_server.stop)
         await self.res_mgr.close()
@@ -532,9 +528,16 @@ class ChunithmBot(Star):
         # 检查是否是管理员
         if not event.is_admin():
             yield event.plain_result("抱歉，只有管理员才能使用此命令。")
+            return
         else:
-            await self.res_mgr.load_data(force_refresh=True)
-            yield event.plain_result(f"数据刷新完成！当前共 {len(self.res_mgr.songs)} 首歌曲")
+            status = await self.res_mgr.fetch_from_api()
+            if status == 'failed':
+                yield event.plain_result("曲库刷新失败，已保留原有数据，请稍后重试。")
+                return
+            message = f"曲库刷新完成，共 {len(self.res_mgr.songs)} 首歌曲。"
+            if status == 'songs_only':
+                message += "别名刷新失败，已保留已有别名。"
+            yield event.plain_result(message)
 
             self.res_mgr.load_config()
             logger.info(f"导入config成功！")
