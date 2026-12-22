@@ -35,6 +35,10 @@ class ResourceManager:
         self.plugin_dir.mkdir(parents=True, exist_ok=True)
         self.help_image = self.plugin_dir / "help_image.png"
         self.songs_file = self.plugin_dir / "songs.json"
+        self.temp_dir = self.plugin_dir / "temp_images"
+        self.temp_dir.mkdir(exist_ok=True)
+        self.jackets_dir = self.plugin_dir / "jackets"
+        self.jackets_dir.mkdir(exist_ok=True)
         self.songs = []
         self.song_map = {}
         self.playable_song_map = {}
@@ -43,6 +47,12 @@ class ResourceManager:
         self.version_abbr_map = {}
         self.version_abbr = {}
         self._version_records = {}
+        self.db_file = self.plugin_dir / "user_data.db"
+        self.db_lock = Lock()
+        self.developer_api_key = ""
+        self.oauth_app = {}
+        self.config_file = self.plugin_dir / "config.json"
+        self.init_db()
         self.genre_abbr_map = {
             "流行 & 动漫": "P&A",
             "niconico": "nico",
@@ -828,6 +838,26 @@ class ResourceManager:
             data[key] = list(self.valid_scores(rows, require_rating=True)) if isinstance(rows, list) else []
         return data
         
+    def _overpower_records(self, data):
+        """按歌曲选择最高单曲 OP，同时单独保留最高难度成绩用于统计。"""
+        records = {}
+        for score in self.valid_scores(data):
+            song_id = score['id']
+            song = self.song_map.get(song_id)
+            if song is None:
+                continue
+            op = self._score_op(score)
+            if op is None:
+                continue
+            record = records.setdefault(song_id, [None, None, None])
+            if record[0] is None or op > record[0]:
+                record[0] = op
+                record[1] = score
+            if score['level_index'] == len(song.get('difficulties', [])) - 1:
+                if record[2] is None or op > self._score_op(record[2]):
+                    record[2] = score
+        return records
+
     async def get_overpower_level(self, qq_number: str, total_time=10):
         token_data = await self.get_access_token(qq_number)
 
@@ -897,30 +927,14 @@ class ResourceManager:
                 total_op[level] += (const + 3) * 5 # 单曲理论值OP = (定数 + 3) * 5
                 all_cnt[level] += 1
 
-        op_list = {} # 防止有重复的成绩，dict的格式为：(song_id, level_index): (overpower, full_combo, rank)
-        
-        for score in self.valid_scores(data):
-            song_id = score['id']
-            level_index = score.get('level_index')
-            overpower = self._score_op(score)
-            full_combo = score.get('full_combo')
-            rank = score.get('rank')
-            if (level_index != 3 and level_index != 4) or song_id is None or overpower is None:
-                continue
-            # 必须要是最高难度
-            if level_index != len(self.song_map[song_id].get("difficulties", [])) - 1:
-                continue
-            
-            if (song_id, level_index) not in op_list:
-                op_list[(song_id, level_index)] = (overpower, full_combo, rank)
-            # 如果有重复成绩，保留更好的成绩
-            elif op_list[(song_id, level_index)][0] < overpower:
-                op_list[(song_id, level_index)] = (overpower, full_combo, rank)
-
+        op_list = self._overpower_records(data)
         for key, value in op_list.items(): # value 为 (overpower, full_combo, rank)
-            song_id, level_index = key
-            overpower, full_combo, rank = value
-            level = self.song_map[song_id]['difficulties'][level_index].get('level', '0')
+            song_id = key
+            overpower, _, stats = value
+            highest = self.song_map[song_id]['difficulties'][-1]
+            level = highest.get('level', '0')
+            full_combo = stats.get('full_combo') if stats else None
+            rank = stats.get('rank') if stats else None
 
             user_op[level] += overpower
 
@@ -955,7 +969,8 @@ class ResourceManager:
         level_list.sort(reverse=True)
         
         for level in level_list:
-            user_op[level] = math.floor(user_op[level] * 100 + 1e-7) / 100
+            raw_user_op = user_op[level]
+            display_user_op = math.floor(raw_user_op * 100 + 1e-7) / 100
             result[level] = {
                 "all": all_cnt[level],
                 "ajc": ajc_cnt[level],
@@ -963,7 +978,7 @@ class ResourceManager:
                 "fc": fc_cnt[level],
                 "sssp": sssp_cnt[level],
                 "sss": sss_cnt[level],
-                "user_op": user_op[level],
+                "user_op": display_user_op,
                 "total_op": total_op[level]
             }
             result["ALL"]['all'] += all_cnt[level]
@@ -972,8 +987,10 @@ class ResourceManager:
             result["ALL"]['fc'] += fc_cnt[level]
             result["ALL"]['sssp'] += sssp_cnt[level]
             result["ALL"]['sss'] += sss_cnt[level]
-            result["ALL"]['user_op'] += user_op[level]
+            result["ALL"]['user_op'] += raw_user_op
             result["ALL"]['total_op'] += total_op[level]
+
+        result["ALL"]["user_op"] = math.floor(result["ALL"]["user_op"] * 100 + 1e-7) / 100
 
         logger.info("计算OVERPOWER完成")
 
@@ -1045,29 +1062,12 @@ class ResourceManager:
                 total_op[version] += (const + 3) * 5 # 单曲理论值OP = (定数 + 3) * 5
                 all_cnt[version] += 1
 
-        op_list = {} # 防止有重复的成绩，dict的格式为：song_id: (overpower, full_combo, rank)
-        
-        for score in self.valid_scores(data):
-            song_id = score['id']
-            level_index = score.get('level_index')
-            overpower = self._score_op(score)
-            full_combo = score.get('full_combo')
-            rank = score.get('rank')
-            if (level_index != 3 and level_index != 4) or song_id is None or overpower is None:
-                continue
-            # 必须要是最高难度
-            if level_index != len(self.song_map[song_id].get("difficulties", [])) - 1:
-                continue
-
-            if song_id not in op_list:
-                op_list[song_id] = (overpower, full_combo, rank)
-            # 如果有重复成绩，保留更好的成绩
-            elif op_list[song_id][0] < overpower:
-                op_list[song_id] = (overpower, full_combo, rank)
-
+        op_list = self._overpower_records(data)
         for key, value in op_list.items(): # value 为 (overpower, full_combo, rank)
             song_id = key
-            overpower, full_combo, rank = value
+            overpower, _, stats = value
+            full_combo = stats.get('full_combo') if stats else None
+            rank = stats.get('rank') if stats else None
             version = self.song_map[song_id]['difficulties'][-1].get('version', 0)
 
             user_op[version] += overpower
@@ -1103,7 +1103,8 @@ class ResourceManager:
         version_list.sort()
         
         for version in version_list:
-            user_op[version] = math.floor(user_op[version] * 100 + 1e-7) / 100
+            raw_user_op = user_op[version]
+            display_user_op = math.floor(raw_user_op * 100 + 1e-7) / 100
             result[version] = {
                 "all": all_cnt[version],
                 "ajc": ajc_cnt[version],
@@ -1111,7 +1112,7 @@ class ResourceManager:
                 "fc": fc_cnt[version],
                 "sssp": sssp_cnt[version],
                 "sss": sss_cnt[version],
-                "user_op": user_op[version],
+                "user_op": display_user_op,
                 "total_op": total_op[version]
             }
             result["ALL"]['all'] += all_cnt[version]
@@ -1120,8 +1121,10 @@ class ResourceManager:
             result["ALL"]['fc'] += fc_cnt[version]
             result["ALL"]['sssp'] += sssp_cnt[version]
             result["ALL"]['sss'] += sss_cnt[version]
-            result["ALL"]['user_op'] += user_op[version]
+            result["ALL"]['user_op'] += raw_user_op
             result["ALL"]['total_op'] += total_op[version]
+
+        result["ALL"]["user_op"] = math.floor(result["ALL"]["user_op"] * 100 + 1e-7) / 100
 
         logger.info("计算OVERPOWER完成")
 
@@ -1195,29 +1198,12 @@ class ResourceManager:
 
         genre_list = ["流行 & 动漫", "niconico", "东方Project", "其他游戏", "彩绿", "音击舞萌", "原创"]
         genre_list = [genre for genre in genre_list if genre in total_op]
-        op_list = {} # 防止有重复的成绩，dict的格式为：song_id: (overpower, full_combo, rank)
-        
-        for score in self.valid_scores(data):
-            song_id = score['id']
-            level_index = score.get('level_index')
-            overpower = self._score_op(score)
-            full_combo = score.get('full_combo')
-            rank = score.get('rank')
-            if (level_index != 3 and level_index != 4) or song_id is None or overpower is None:
-                continue
-            # 必须要是最高难度
-            if level_index != len(self.song_map[song_id].get("difficulties", [])) - 1:
-                continue
-
-            if song_id not in op_list:
-                op_list[song_id] = (overpower, full_combo, rank)
-            # 如果有重复成绩，保留更好的成绩
-            elif op_list[song_id][0] < overpower:
-                op_list[song_id] = (overpower, full_combo, rank)
-
+        op_list = self._overpower_records(data)
         for key, value in op_list.items(): # value 为 (overpower, full_combo, rank)
             song_id = key
-            overpower, full_combo, rank = value
+            overpower, _, stats = value
+            full_combo = stats.get('full_combo') if stats else None
+            rank = stats.get('rank') if stats else None
             genre = self.song_map[song_id].get('genre', '未知')
 
             user_op[genre] += overpower
@@ -1252,7 +1238,8 @@ class ResourceManager:
         }
         
         for genre in genre_list:
-            user_op[genre] = math.floor(user_op[genre] * 100 + 1e-7) / 100
+            raw_user_op = user_op[genre]
+            display_user_op = math.floor(raw_user_op * 100 + 1e-7) / 100
             result[genre] = {
                 "all": all_cnt[genre],
                 "ajc": ajc_cnt[genre],
@@ -1260,7 +1247,7 @@ class ResourceManager:
                 "fc": fc_cnt[genre],
                 "sssp": sssp_cnt[genre],
                 "sss": sss_cnt[genre],
-                "user_op": user_op[genre],
+                "user_op": display_user_op,
                 "total_op": total_op[genre]
             }
             result["ALL"]['all'] += all_cnt[genre]
@@ -1269,8 +1256,10 @@ class ResourceManager:
             result["ALL"]['fc'] += fc_cnt[genre]
             result["ALL"]['sssp'] += sssp_cnt[genre]
             result["ALL"]['sss'] += sss_cnt[genre]
-            result["ALL"]['user_op'] += user_op[genre]
+            result["ALL"]['user_op'] += raw_user_op
             result["ALL"]['total_op'] += total_op[genre]
+
+        result["ALL"]["user_op"] = math.floor(result["ALL"]["user_op"] * 100 + 1e-7) / 100
 
         logger.info("计算OVERPOWER完成")
 
