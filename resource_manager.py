@@ -40,42 +40,9 @@ class ResourceManager:
         self.playable_song_map = {}
         self._refresh_lock = asyncio.Lock()
         self.version_map = {0: "UNKNOWN"}
-        self.temp_dir = self.plugin_dir / "temp_images"
-        self.temp_dir.mkdir(exist_ok=True)
-        self.jackets_dir = self.plugin_dir / "jackets"
-        self.jackets_dir.mkdir(exist_ok=True)  # 确保目录存在
-        
-        # 数据库配置
-        self.db_file = self.plugin_dir / "user_data.db"
-        self.db_lock = Lock()  # 线程锁，防止并发冲突
-        self.init_db()
-
-        self.developer_api_key = ""
-        self.oauth_app = {}
-        self.config_file = self.plugin_dir / "config.json"
-        self.version_abbr_map = {
-            10000: "ORI",
-            10500: "ORI+",
-            11000: "AIR",
-            11500: "AIR+",
-            12000: "STAR",
-            12500: "STAR+",
-            13000: "AMZ",
-            13500: "AMZ+",
-            14000: "CRY",
-            14500: "CRY+",
-            15000: "PARA",
-            15500: "PARA×",
-            20000: "NEW",
-            20500: "NEW+",
-            21000: "SUN",
-            21500: "SUN+",
-            22000: "LMN",
-            22500: "LMN+",
-            23000: "VRS",
-            24000: "XVRS",
-            24500: "XVX"
-        }
+        self.version_abbr_map = {}
+        self.version_abbr = {}
+        self._version_records = {}
         self.genre_abbr_map = {
             "流行 & 动漫": "P&A",
             "niconico": "nico",
@@ -93,30 +60,6 @@ class ResourceManager:
         }
         self.level_map = {}
         self.generate_level_map()
-        self.version_abbr = {
-            10000: ["origin", "ori"],
-            10500: ["origin plus", "ori plus", "origin+", "ori+"],
-            11000: ["air"],
-            11500: ["air plus", "air+"],
-            12000: ["star"],
-            12500: ["star plus", "star+"],
-            13000: ["amazon", "ama", "amz", "amaz"],
-            13500: ["amazon plus", "ama plus", "amz plus", "amaz plus", "amazon+", "amz+", "ama+", "amaz+"],
-            14000: ["crystal", "cry"],
-            14500: ["crystal plus", "cry plus", "crystal+", "cry+"],
-            15000: ["paradise", "para"],
-            15500: ["paradise lost", "para lost", "paradisex", "parax", "pl"],
-            20000: ["new"],
-            20500: ["new plus", "new+"],
-            21000: ["sun"],
-            21500: ["sun plus", "sun+"],
-            22000: ["luminous", "lmn", "lum"],
-            22500: ["luminous plus", "lmn plus", "lum plus", "luminous+", "lmn+", "lum+"],
-            23000: ["verse", "vrs"],
-            24000: ["x-verse", "x-vrs", "x verse", "x vrs", "x-v", "xv"],
-            24500: ["x-verse-x", "x-vrs-x", "x verse x", "x vrs x", "xvrsx", "xversex", "xvx", "x-v-x"]
-        }
-
     @staticmethod
     def _parse_random_range(value):
         """返回定数闭区间，整数和 + 标级沿用插件的分档规则。"""
@@ -523,8 +466,37 @@ class ResourceManager:
             'refresh_token': refresh_token,
         })
 
-    @staticmethod
-    def _catalog_indexes(songs, versions):
+    def _configure_versions(self, versions, previous=None):
+        """从 songs.json 的 versions 读取查询别名和唯一显示简称。"""
+        records = {}
+        for item in versions or []:
+            if not isinstance(item, dict) or type(item.get('version')) is not int:
+                continue
+            number = item['version']
+            old = (previous or {}).get(number, {})
+            title = str(item.get('title') or old.get('title') or number)
+            aliases = item.get('aliases', old.get('aliases', []))
+            if not isinstance(aliases, list):
+                aliases = []
+            aliases = [str(a).strip().lower() for a in aliases if str(a).strip()]
+            if not aliases:
+                aliases = [title.lower(), re.sub(r'^chunithm\s+', '', title.lower())]
+            display = item.get('abbr', old.get('abbr'))
+            if not isinstance(display, str) or not display.strip():
+                display = title
+            records[number] = {
+                'id': item.get('id'),
+                'title': title,
+                'version': number,
+                'aliases': list(dict.fromkeys(aliases)),
+                'abbr': display.strip(),
+            }
+        self._version_records = records
+        self.version_abbr = {n: r['aliases'] for n, r in records.items()}
+        self.version_abbr_map = {n: r['abbr'] for n, r in records.items()}
+        return [records[n] for n in sorted(records)]
+
+    def _catalog_indexes(self, songs, versions):
         if not isinstance(songs, list) or not songs or not isinstance(versions, list):
             raise ValueError("曲库格式异常")
         complete, playable = {}, {}
@@ -556,7 +528,8 @@ class ResourceManager:
                 with self.songs_file.open(encoding='utf-8') as f:
                     data = json.load(f)
                 songs = data['songs']
-                indexes = self._catalog_indexes(songs, data.get('versions', []))
+                versions = self._configure_versions(data.get('versions', []), self._version_records)
+                indexes = self._catalog_indexes(songs, versions)
                 self.song_map, self.playable_song_map, self.version_map = indexes
                 self.songs = songs
                 return songs
@@ -590,7 +563,7 @@ class ResourceManager:
             if status != 200 or not isinstance(data, dict) or not isinstance(data.get('songs'), list):
                 raise ValueError(f'歌曲API返回错误: HTTP {status}')
             songs = data['songs']
-            versions = data.get('versions', [])
+            versions = self._configure_versions(data.get('versions', []), self._version_records)
             indexes = self._catalog_indexes(songs, versions)
             result = 'ok'
             try:
@@ -1404,15 +1377,17 @@ class ResourceManager:
     async def get_max_best(self):
         b30_list = []
         n20_list = []
-        new_version1 = 24000 # X-VERSE
-        new_version2 = 24500 # X-VERSE-X
+        known_versions = getattr(self, '_version_records', None) or {
+            key: {} for key in self.version_map if isinstance(key, int) and key > 0
+        }
+        new_versions = set(sorted(known_versions)[-2:])
         b30_lowest = 0
         n20_lowest = 0
 
         for song in self.playable_song_map.values():
             if song.get('id', 9999) >= 8000: # WE谱
                 continue
-            if song['version'] == new_version1 or song['version'] == new_version2:
+            if song['version'] in new_versions:
                 # 新曲
                 for difficulty in song['difficulties']:
                     const = difficulty['level_value']
