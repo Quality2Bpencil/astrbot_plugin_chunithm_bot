@@ -1,4 +1,5 @@
 import os
+import asyncio
 import random
 import string
 import re
@@ -61,6 +62,7 @@ class ImageGenerator:
         self._jacket_cache = OrderedDict()
         self._jacket_cache_bytes = 0
         self._jacket_cache_limit = 32 * 1024 * 1024
+        self._render_semaphore = asyncio.Semaphore(2)
 
     def _render_jacket(self, jacket_path, size, radius, blur=6, opacity=110):
         """缓存处理后的曲绘；文件更新或绘制参数变化时重新生成。"""
@@ -91,6 +93,13 @@ class ImageGenerator:
             self._jacket_cache_bytes += image_bytes
             return rendered.copy()
         return rendered
+
+    async def _render_jacket_async(self, jacket_path, size, radius, blur=6, opacity=110):
+        """把 Pillow 曲绘处理移出事件循环，避免阻塞其他指令。"""
+        async with self._render_semaphore:
+            return await asyncio.to_thread(
+                self._render_jacket, jacket_path, size, radius, blur, opacity
+            )
 
     def save_compact_webp(self, image: Image.Image, output_path):
         """优先保存为 WebP 以减小体积；失败时回退到 PNG。"""
@@ -619,6 +628,7 @@ class ImageGenerator:
             # 圆角矩形底
             index = 0
             for song in songs:
+                await asyncio.sleep(0)
                 level_index = song.get('level_index', -1)
                 x1 = bg_x0 + (index % col_num) * bg_spacing_x
                 y1 = top_y + bg_y0 + (index // col_num) * bg_spacing_y
@@ -724,7 +734,7 @@ class ImageGenerator:
                 jacket_y = top_y + bg_y0 + (index // col_num) * bg_spacing_y + 12
 
                 try:
-                    jacket_with_shadow = self._render_jacket(
+                    jacket_with_shadow = await self._render_jacket_async(
                         jacket_path, jacket_size, jacket_radius
                     )
 
@@ -764,7 +774,7 @@ class ImageGenerator:
             random_name = ''.join(random.choices(string.ascii_letters + string.digits, k=8))
             output_path = self.temp_dir / f"dsb_{random_name}.webp"
         
-        output_path = self.save_compact_webp(canvas, output_path)
+        output_path = await asyncio.to_thread(self.save_compact_webp, canvas, output_path)
         return str(output_path)
 
     async def create_song_info_image(self, song_data, output_path=None):
@@ -864,7 +874,7 @@ class ImageGenerator:
         jacket_y = 257
         
         try:
-            jacket_with_shadow = self._render_jacket(
+            jacket_with_shadow = await self._render_jacket_async(
                 jacket_path, jacket_size, jacket_radius, blur=5, opacity=180
             )
             if disabled:
@@ -945,7 +955,7 @@ class ImageGenerator:
         if output_path is None:
             random_name = ''.join(random.choices(string.ascii_letters + string.digits, k=8))
             output_path = self.temp_dir / f"song_info_{random_name}.webp"
-        return str(self.save_compact_webp(canvas, output_path))
+        return str(await asyncio.to_thread(self.save_compact_webp, canvas, output_path))
 
     def _rating_gradient(self, size, color_name):
         """领域色共享渲染；虹色使用二维渐变，保留参考图的上下色彩变化。"""
@@ -1117,6 +1127,9 @@ class ImageGenerator:
         b30 = self._rating_digits(bests, 30)
         n20 = self._rating_digits(new_bests, 20)
         b50 = b30 if best30_only else self._rating_digits(bests + new_bests, 50)
+        await self.res_mgr.prefetch_jackets(
+            [row['id'] for row in bests + new_bests]
+        )
         canvas = self._create_b30_background(rating_possession, b50 / 10000, best30_only, best30_title)
         
         jacket_size = 140
@@ -1200,6 +1213,7 @@ class ImageGenerator:
 
         bests += [None] * (30 - len(bests))
         for song in bests + new_bests:
+            await asyncio.sleep(0)
             # New 20 要再往下一点
             if index == 30:
                 new_dy = 123
@@ -1218,7 +1232,7 @@ class ImageGenerator:
             jacket_y = jacket_y0 + (index // 5) * delta_y + new_dy
 
             try:
-                jacket_with_shadow = self._render_jacket(
+                jacket_with_shadow = await self._render_jacket_async(
                     jacket_path, jacket_size, jacket_radius
                 )
 
@@ -1365,7 +1379,7 @@ class ImageGenerator:
             random_name = ''.join(random.choices(string.ascii_letters + string.digits, k=8))
             output_path = self.temp_dir / f"b30_{random_name}.webp"
         
-        output_path = self.save_compact_webp(canvas, output_path)
+        output_path = await asyncio.to_thread(self.save_compact_webp, canvas, output_path)
         return str(output_path)
     
     async def create_overpower_image(self, data, player_name="CHUNITHM", arg="level", output_path=None, rating_possession="normal"):
@@ -1707,7 +1721,7 @@ class ImageGenerator:
             random_name = ''.join(random.choices(string.ascii_letters + string.digits, k=8))
             output_path = self.temp_dir / f"overpower_{random_name}.webp"
         
-        output_path = self.save_compact_webp(canvas, output_path)
+        output_path = await asyncio.to_thread(self.save_compact_webp, canvas, output_path)
         return str(output_path)
     
     async def create_list_image(self, data, player_name="CHUNITHM", output_path=None, rating_possession="normal"):
@@ -1831,6 +1845,7 @@ class ImageGenerator:
             # 单曲圆角矩形底
             index = 0
             for key, song in songs.items():
+                await asyncio.sleep(0)
                 level_index = song.get('level_index', -1)
                 x1 = bg_x0 + (index % col_num) * bg_spacing_x
                 y1 = top_y + bg_y0 + (index // col_num) * bg_spacing_y
@@ -2067,7 +2082,7 @@ class ImageGenerator:
                 jacket_y = top_y + bg_y0 + (index // col_num) * bg_spacing_y + 12
 
                 try:
-                    jacket_with_shadow = self._render_jacket(
+                    jacket_with_shadow = await self._render_jacket_async(
                         jacket_path, jacket_size, jacket_radius
                     )
 
@@ -2185,5 +2200,5 @@ class ImageGenerator:
             random_name = ''.join(random.choices(string.ascii_letters + string.digits, k=8))
             output_path = self.temp_dir / f"list_{random_name}.webp"
         
-        output_path = self.save_compact_webp(canvas, output_path)
+        output_path = await asyncio.to_thread(self.save_compact_webp, canvas, output_path)
         return str(output_path)

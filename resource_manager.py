@@ -8,7 +8,6 @@ import re
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from astrbot.api import logger
-from curl_cffi.requests import AsyncSession
 from enum import Enum
 import time
 import sqlite3
@@ -27,6 +26,10 @@ class ResourceManager:
             data_root: AstrBot 数据根目录
         """
         self._http = LxnsClient(logger)
+        self._jacket_session = None
+        self._jacket_session_loop = None
+        self._jacket_semaphore = None
+        self._jacket_tasks = {}
         self._token_refresh_locks = {}
         self.plugin_dir = data_root / "plugin_data" / plugin_name
         self.plugin_dir.mkdir(parents=True, exist_ok=True)
@@ -379,6 +382,14 @@ class ResourceManager:
             return False
 
     async def close(self):
+        tasks = tuple(self._jacket_tasks.values())
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._jacket_tasks.clear()
+        if self._jacket_session is not None and not self._jacket_session.closed:
+            await self._jacket_session.close()
         await self._http.close()
 
     @staticmethod
@@ -632,35 +643,66 @@ class ResourceManager:
         Returns:
             Path: 曲绘文件的本地路径
         """
-        # 构造本地文件路径
         jacket_path = self.jackets_dir / f"{song_id}.png"
-        
-        # 1. 如果本地已有，直接返回
-        if jacket_path.exists():
-            logger.info(f"从本地加载曲绘: {song_id}")
+        if jacket_path.is_file():
+            logger.debug(f"从本地加载曲绘: {song_id}")
             return jacket_path
-        
-        # 2. 本地没有，从API下载
-        logger.info(f"正在下载曲绘: {song_id}")
-        url = f"https://assets2.lxns.net/chunithm/jacket/{song_id}.png"
-        
+
+        loop = asyncio.get_running_loop()
+        if self._jacket_session_loop is not None and self._jacket_session_loop is not loop:
+            raise RuntimeError("曲绘 HTTP 会话不能跨事件循环使用")
+        if self._jacket_session is None or self._jacket_session.closed:
+            self._jacket_session_loop = loop
+            self._jacket_session = aiohttp.ClientSession(
+                connector=aiohttp.TCPConnector(limit=12, limit_per_host=6, ttl_dns_cache=300),
+                cookie_jar=aiohttp.DummyCookieJar(),
+            )
+            self._jacket_semaphore = asyncio.Semaphore(6)
+
+        task = self._jacket_tasks.get(song_id)
+        if task is None:
+            task = asyncio.create_task(self._download_jacket(song_id, jacket_path))
+            self._jacket_tasks[song_id] = task
         try:
-            async with AsyncSession(impersonate="chrome") as session:
-                r = await session.get(url, timeout=10)
-                
-                if r.status_code == 200:
-                    # 保存到本地
-                    with open(jacket_path, 'wb') as f:
-                        f.write(r.content)
-                    logger.info(f"曲绘下载成功: {song_id}")
-                    return jacket_path
-                else:
-                    logger.error(f"曲绘下载失败 {song_id}: {r.status_code}")
-                    return None
-                    
-        except Exception as e:
-            logger.error(f"曲绘下载异常 {song_id}: {e}")
+            return await task
+        finally:
+            if task.done() and self._jacket_tasks.get(song_id) is task:
+                self._jacket_tasks.pop(song_id, None)
+
+    async def _download_jacket(self, song_id, jacket_path):
+        url = f"https://assets2.lxns.net/chunithm/jacket/{song_id}.png"
+        try:
+            async with self._jacket_semaphore:
+                async with self._jacket_session.get(
+                    url, timeout=aiohttp.ClientTimeout(total=10), allow_redirects=False
+                ) as response:
+                    if response.status != 200:
+                        logger.warning(f"曲绘下载失败 {song_id}: HTTP {response.status}")
+                        return None
+                    payload = await response.read()
+            if not payload.startswith(b"\x89PNG\r\n\x1a\n"):
+                logger.warning(f"曲绘响应格式异常: {song_id}")
+                return None
+            temp_path = jacket_path.with_name(f".{jacket_path.name}.{id(asyncio.current_task())}.tmp")
+            try:
+                await asyncio.to_thread(temp_path.write_bytes, payload)
+                await asyncio.to_thread(temp_path.replace, jacket_path)
+            finally:
+                if temp_path.exists():
+                    temp_path.unlink(missing_ok=True)
+            logger.debug(f"曲绘下载成功: {song_id}")
+            return jacket_path
+        except asyncio.CancelledError:
+            raise
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
+            logger.warning(f"曲绘下载异常 {song_id}: {type(exc).__name__}")
             return None
+
+    async def prefetch_jackets(self, song_ids):
+        """有限并发预取曲绘，去重后复用同一下载任务。"""
+        ids = tuple(dict.fromkeys(i for i in song_ids if isinstance(i, int)))
+        if ids:
+            await asyncio.gather(*(self.get_jacket(i) for i in ids), return_exceptions=True)
         
     async def get_from_developer_api(self, url, total_time=10, headers=None, return_error=False):
         if not headers:
